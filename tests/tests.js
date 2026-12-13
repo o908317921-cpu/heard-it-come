@@ -6,7 +6,7 @@ import { AlertEngine, alertLevelOf, sceneSummary, speedDescription, frameSummary
 import { toCsv, parseOverrides, frameTimes, ttcError, parseLabels, clipAlert, evaluateClips, labelTemplate, boxNoise } from "./video-core.js";
 import { ByteTracker } from "../js/tracker.js";
 import { HazardDetector } from "../js/detector.js";
-import { CameraMotionEstimator } from "../js/motion.js";
+import { CameraMotionEstimator, cameraPitchDeg } from "../js/motion.js";
 import { keepLargestComponent, maskElongation } from "../js/yolo.js";
 import { downloadWithRetry, INTEGRITY, sha256Hex } from "../js/ort.js";
 import { findGroundSteps, trafficLightColor, crosswalkStripes, SceneCues, pickLight, pedestrianSignals } from "../js/scene.js";
@@ -1639,7 +1639,7 @@ test("影片分析：CSV、設定覆寫檢查、幀時間", () => {
   eq(ttcError(crowd, 5).id, 7);
 });
 test("實驗二：標註檔、每段第一句警報、精確率／召回率／F1／提前時間／方向", () => {
-  const labels = parseLabels("﻿檔名,應警示,碰撞時刻,方向\na.mp4,1,4.0,中\nb.mp4,1,3.0,左\nc.mp4,0,,\nd.mp4,1,5.0,右\ne.mp4,0,,");
+  const labels = parseLabels("\uFEFF檔名,應警示,碰撞時刻,方向\na.mp4,1,4.0,中\nb.mp4,1,3.0,左\nc.mp4,0,,\nd.mp4,1,5.0,右\ne.mp4,0,,");
   eq(labels.get("a"), { alert: true, tc: 4, dir: "center" });
   let err = ""; try { parseLabels("檔名,應警示\nx,2"); } catch (e) { err = e.message; }
   assert(err.includes("1 或 0"), "應警示只能 1 或 0");
@@ -1830,7 +1830,7 @@ test("實測紀錄：誤報標記、漏報、摘要、CSV", () => {
   const sum = new FieldLog(store).summary();      // 存起來，重新開啟網頁還在
   eq([sum.sessions, sum.alerts, sum.falseAlarms, sum.misses, sum.falseRate], [1, 2, 1, 1, 50]);
   const csv = log.csv();
-  assert(csv.startsWith("﻿時間,"), "要有 BOM 與標題");
+  assert(csv.startsWith("\uFEFF時間,"), "要有 BOM 與標題");
   assert(csv.includes("危險，正前方行人,行人,center,2.3,3,1.2,9.6,"), csv);
   assert(csv.includes("前方紅燈,,,,,,,誤報"), "誤報標在最近那一句");
   eq(sum.ttc["危險"], { n: 1, mean: 2.3 }, "碰撞時間統計");
@@ -1871,6 +1871,26 @@ test("實測紀錄：效能取樣（實驗四）", () => {
   const sum = log.summary();
   eq([sum.perfSamples, sum.fps, sum.frameMs], [2, 11, 90]);
   assert(log.csv().includes(",效能,,,,,,,,12,,80,webgpu,開"), log.csv());
+});
+test("鏡頭俯仰角：直立 0°、iPhone 與 Android 的 z 正負號相反、超出範圍不出錯", () => {
+  eq(cameraPitchDeg(0, true), 0);
+  // 平放螢幕朝上：鏡頭朝地 −90°。Android 回報 z ≈ +1，iPhone 回報 z ≈ −1
+  assert(Math.abs(cameraPitchDeg(1, false) - (-90)) < 1e-9, "cameraPitchDeg(1, false)");
+  assert(Math.abs(cameraPitchDeg(-1, true) - (-90)) < 1e-9, "cameraPitchDeg(-1, true)");
+  assert(Math.abs(cameraPitchDeg(-Math.sin(10 * Math.PI / 180), false) - (10)) < 1e-9, "cameraPitchDeg(-Math.sin(10 * Math.PI / 180), false)");   // Android 鏡頭朝上 10°
+  assert(Math.abs(cameraPitchDeg(1.02, false) - (-90)) < 1e-9, "cameraPitchDeg(1.02, false)");                          // 加速度雜訊讓比值略超過 1
+});
+test("實測紀錄：警報與效能取樣記下鏡頭俯仰角，沒有感測器時留空", () => {
+  const log = new FieldLog(memoryStorage());
+  log.start();
+  log.alert("停", "停", null, 10, -3.14);
+  log.perf({ fps: 10, ms: 90, yolo: "wasm", depth: false, pitch: 2.06 });
+  log.perf({ fps: 10, ms: 90, yolo: "wasm", depth: false });
+  const lines = log.csv().split("\r\n");
+  assert(lines[0].endsWith(",深度模型,鏡頭俯仰度"), lines[0]);
+  assert(lines.some(l => l.includes(",警報,停,停,") && l.endsWith(",-3.1")), lines.join("\n"));
+  assert(lines.some(l => l.endsWith(",wasm,關,2.1")), lines.join("\n"));
+  assert(lines.some(l => l.endsWith(",wasm,關,")), "沒有俯仰角時最後一欄留空");
 });
 
 export async function run(log, withModel) {

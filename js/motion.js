@@ -9,6 +9,14 @@
 import { C } from "./config.js";
 import { focalPx } from "./analysis.js";
 
+// 鏡頭俯仰角（度，正 = 朝上、0 = 水平）：zRatio 是重力加速度在螢幕法線（z 軸）的分量 ÷ 總長。
+// 後鏡頭朝 −z；Android 平放螢幕朝上時 z ≈ +1（鏡頭朝地 −90°），iPhone 回報的 z 正負號相反。
+// 離線分析用它求地平線位置（地平線在畫面中線上方 f·tan(俯仰) 像素），才能由腳的位置估距離與來人身高。
+export function cameraPitchDeg(zRatio, ios) {
+  const z = Math.max(-1, Math.min(1, zRatio));
+  return Math.asin(ios ? z : -z) * 180 / Math.PI;
+}
+
 // 灰階圖縮小（區域平均）：gray 為 Float32Array 或 Uint8Array，回傳 Float32Array
 export function downsample(gray, w, h, outW, outH) {
   const out = new Float32Array(outW * outH);

@@ -8,6 +8,7 @@ import { DepthWorker } from "./depth.js";
 import { drawOverlay } from "./overlay.js";
 import { qrSvg } from "./qr.js";
 import { FieldLog } from "./fieldlog.js";
+import { cameraPitchDeg } from "./motion.js";
 // detector.js 與 yolo.js 會從 CDN 載入 ONNX Runtime，放到按下開始才載入：
 // 寫在最上面的話，沒有網路時整個程式都載不起來，大按鈕按了沒反應，也沒有語音能說明原因
 let HazardDetector = null, YoloSegmenter = null;
@@ -64,6 +65,10 @@ function savePrefs() {
     : prefs.fieldlog ? "實測紀錄開啟：每句警報都會記在這支手機裡，偵測時可以按「標記誤報」「標記漏報」。" : "";
 }
 const fieldlog = new FieldLog();
+// Heard It Come：混合系統的模型（約 60 KB）。載入失敗就照原本的數學判斷，偵測不會因此停擺
+let hybridSpec = null;
+const hybridReady = fetch("models/hybrid-model.json").then(r => (r.ok ? r.json() : null)).then(s => { hybridSpec = s; return s; })
+  .catch(() => null);
 let fpsCount = 0, fpsT = performance.now(), fps = 0, lastPerfLog = 0;
 const shownWarnings = new Set();
 
@@ -71,11 +76,14 @@ const shownWarnings = new Set();
 // 換算成畫面座標的「偏航、俯仰」角速度（rad/s），正值代表背景往右／往下移
 let gyroSum = [0, 0], gyroCount = 0, lastFastTurn = -Infinity;
 let tiltRatio = 0, tiltSince = null, lastTiltVoice = -Infinity, tiltGap = 20000, uprightSince = null, tiltTold = false;
+let gravitySeen = false;
+// 鏡頭俯仰角（度）；沒有加速度計時為 null，紀錄與畫面就不寫
+const pitchDeg = () => (gravitySeen ? cameraPitchDeg(tiltRatio, isIOS) : null);
 function onMotion(e) {
   const a = e.accelerationIncludingGravity;
   if (a && a.z != null) {
     const n = Math.hypot(a.x, a.y, a.z);
-    if (n > 5) tiltRatio = 0.9 * tiltRatio + 0.1 * a.z / n;
+    if (n > 5) { tiltRatio = 0.9 * tiltRatio + 0.1 * a.z / n; gravitySeen = true; }
   }
   const r = e.rotationRate;
   if (!r || r.beta == null || r.gamma == null) return;
@@ -368,6 +376,7 @@ async function loop(id) {
       try {
         yolo = await YoloSegmenter.loadWasm();
         detector = new HazardDetector(yolo, depth);
+        detector.useHybrid(hybridSpec);
         detector.reset();
         engine = new AlertEngine();
         $("notice").textContent = "顯示晶片出了問題，已改用 CPU 繼續偵測，警報可能較晚。";
@@ -440,6 +449,7 @@ async function processFrame(now, id) {
 
   const procStart = performance.now();
   detector.tiltOk = Math.abs(tiltRatio) <= C.STEP_MAX_TILT;
+  detector.pitchDeg = pitchDeg();
   const tracks = await detector.process(frame, now, takeGyro());
   const procMs = performance.now() - procStart;
   if (!running || id !== runId) return;   // 等待辨識時已經按了停止，或這一幀已被判定卡住
@@ -473,7 +483,7 @@ async function processFrame(now, id) {
   for (const [text, pri] of said) {
     if (prefs.mode !== "voice" && !((pri === 0 && text !== C.CLEAR_TEXT) || pri >= 4)) continue;
     audio.say(text, pri);
-    if (prefs.fieldlog && pri > 0) fieldlog.alert(text, alertKind(text, pri), alertTarget(tracks), fps);
+    if (prefs.fieldlog && pri > 0) fieldlog.alert(text, alertKind(text, pri), alertTarget(tracks), fps, pitchDeg());
   }
   for (const [text, dir] of update.alerts) {
     console.info("[警報]", text, dir ? C.DIRECTION_TEXT[dir] : "");
@@ -503,12 +513,14 @@ async function processFrame(now, id) {
   if (t - fpsT >= 1000) { fps = fpsCount * 1000 / (t - fpsT); fpsCount = 0; fpsT = t; }
   // 實驗四：實測紀錄開著時，每 FIELDLOG_PERF_SEC 秒記一次幀率與每幀耗時
   if (prefs.fieldlog && fps > 0 && t - lastPerfLog >= C.FIELDLOG_PERF_SEC * 1000) {
-    fieldlog.perf({ fps, ms: procMs, yolo: yolo.backend, depth: !!depth?.ready });
+    fieldlog.perf({ fps, ms: procMs, yolo: yolo.backend, depth: !!depth?.ready, pitch: pitchDeg() });
     lastPerfLog = t;
   }
   const motion = { gyro: "陀螺儀", flow: "背景比對", "gyro+flow": "陀螺儀＋背景比對" }[detector.cameraMotion.source];
   $("stats").textContent = `${fps.toFixed(1)} FPS · 每幀 ${procMs.toFixed(0)} ms · YOLO ${yolo.backend.toUpperCase()} `
-    + `${detector.lastDetectMs.toFixed(0)} ms · ${depthStatus()}` + (motion ? ` · 晃動補償：${motion}` : "");
+    + `${detector.lastDetectMs.toFixed(0)} ms · ${depthStatus()}` + (motion ? ` · 晃動補償：${motion}` : "")
+    + (pitchDeg() != null ? ` · 鏡頭俯仰 ${pitchDeg().toFixed(1)}°` : "")
+    + (detector.hybrid ? " · 判斷：AI 混合" : " · 判斷：純數學（AI 模型未載入）");
 }
 
 // ---------- 載入模型（第一次約 20～35 MB，之後從瀏覽器快取讀取）----------
@@ -671,7 +683,8 @@ $("startBtn").onclick = async () => {
     if (id !== runId) return;           // 載入模型時已經按了停止
     // 只有 WASM 的手機每秒僅約 4 幀（報告實驗四），運算要留給碰撞偵測
     if (C.DEPTH_ENABLED && !depth && (yolo.backend !== "wasm" || C.DEPTH_ON_WASM)) { depth = new DepthWorker(); depth.start(); }
-    detector = detector || new HazardDetector(yolo, depth);
+    await hybridReady;
+    if (!detector) { detector = new HazardDetector(yolo, depth); detector.useHybrid(hybridSpec); }
     detector.reset();
     engine = new AlertEngine();
     lastTracks = []; lastHazards = []; hasFrame = false;

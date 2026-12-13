@@ -8,6 +8,8 @@ import { HazardDetector } from "../js/detector.js";
 import { AlertEngine, alertLevelOf } from "../js/alerts.js";
 import { toCsv, parseOverrides, frameTimes, ttcError, parseLabels, clipAlert, evaluateClips, labelTemplate, boxNoise } from "./video-core.js";
 
+// Heard It Come：逐幀分析也用混合系統（與手機相同）；載入失敗則為純數學
+const hybridSpec = await fetch("../models/hybrid-model.json").then(r => (r.ok ? r.json() : null)).catch(() => null);
 const $ = id => document.getElementById(id);
 const log = t => { $("log").textContent = t; };
 let trackRows = [], alertRows = [], summaryRows = [], stopRequested = false, baseName = "video", configName = "";
@@ -177,6 +179,7 @@ async function analyzeOne(file, fps, yolo, depth, label) {
     const view = $("view"); view.width = grab.width; view.height = grab.height;
 
     const detector = new HazardDetector(yolo, depth);
+    detector.useHybrid(hybridSpec);
     detector.tiltOk = true;                        // 影片沒有傾斜角度資料：當作手機拿直
     const engine = new AlertEngine();
     const times = frameTimes(video.duration, fps);

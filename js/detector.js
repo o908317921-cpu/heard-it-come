@@ -9,6 +9,7 @@ import {
 import { maskElongation } from "./yolo.js";
 import { ByteTracker } from "./tracker.js";
 import { CameraMotionEstimator } from "./motion.js";
+import { HybridJudge } from "./hybrid.js";
 import { SceneCues, findGroundSteps } from "./scene.js";
 
 // ============================================================
@@ -113,7 +114,11 @@ export class HazardDetector {
     this.reset();
   }
 
+  // Heard It Come：載入混合系統（數學＋AI）。spec＝models/hybrid-model.json；null＝只用原本的數學判斷
+  useHybrid(spec) { this.hybrid = spec ? new HybridJudge(spec) : null; }
+
   reset() {
+    if (this.hybrid) this.hybrid = new HybridJudge(this.hybrid.spec);   // 換畫面尺寸、重新開始：舊軌跡不能用
     this.trackedObjects = new Map();
     this.recentStates = new Map();    // 剛被放掉的物體狀態（EXIT_HOLD_KEEPS_HISTORY）
     this.frameIndex = 0;
@@ -675,6 +680,8 @@ export class HazardDetector {
       // 前方有地面高低差（連還沒確認的也算）時不判斷斑馬線：實測裡樓梯的踏面看起來就像白色橫條
       crosswalk: C.CROSSWALK_ENABLED && !this.staticState.has("level") && now - this.groundFlatAt <= C.DEPTH_MAX_AGE_SEC, w, h, pathCenterX: pathCenterX ?? w / 2, now,
     });
+    // Heard It Come：「會不會撞」改由混合系統決定（行人、車輛）；俯仰角由 app.js 每幀設定，用來定地平線
+    if (this.hybrid) this.hybrid.apply(results, now, w, h, C.CAMERA_HEIGHT_CM / 100, this.pitchDeg ?? null);
     return results;
   }
 }
