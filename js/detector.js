@@ -681,7 +681,7 @@ export class HazardDetector {
       crosswalk: C.CROSSWALK_ENABLED && !this.staticState.has("level") && now - this.groundFlatAt <= C.DEPTH_MAX_AGE_SEC, w, h, pathCenterX: pathCenterX ?? w / 2, now,
     });
     // Heard It Come：「會不會撞」改由混合系統決定（行人、車輛）；俯仰角由 app.js 每幀設定，用來定地平線
-    if (this.hybrid) this.hybrid.apply(results, now, w, h, C.CAMERA_HEIGHT_CM / 100, this.pitchDeg ?? null);
+    if (this.hybrid) this.hybrid.apply(results, now, w, h, C.CAMERA_HEIGHT_CM / 100, this.pitchDeg ?? null, motion);
     return results;
   }
 }

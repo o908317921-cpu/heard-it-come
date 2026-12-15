@@ -39,12 +39,14 @@ export class FieldLog {
   }
 
   // text：念出的句子；track：這句警報針對的物體（可為 null）；fps：當時每秒幾幀；pitch：鏡頭俯仰角（度，正 = 朝上）
+  // Heard It Come：同時記下混合系統的判斷（AI 碰撞機率、哪一關決定的），回來才知道每次警報或誤報是誰造成的
   alert(text, kind, track = null, fps = null, pitch = null) {
     if (!this.session) return null;
     return this.push({
       type: "alert", kind, text,
       obj: track?.label ?? null, dir: track?.horizontalPosition ?? null,
       ttc: fixed(track?.ttcSec), dist: fixed(track?.distanceM), age: fixed(track?.ageSec), fps: fixed(fps), pitch: fixed(pitch),
+      ai: fixed(track?.hybrid?.p, 2), gate: track?.hybrid?.gate ?? null, mode: track ? (track.hybrid ? "混合" : "純數學") : null,
     });
   }
 
@@ -92,7 +94,8 @@ export class FieldLog {
   }
 
   csv() {
-    const head = ["時間", "場次", "類型", "警報種類", "內容", "物體", "方向", "TTC秒", "距離公尺", "已追蹤秒", "FPS", "標記", "每幀毫秒", "辨識引擎", "深度模型", "鏡頭俯仰度"];
+    const head = ["時間", "場次", "類型", "警報種類", "內容", "物體", "方向", "TTC秒", "距離公尺", "已追蹤秒", "FPS", "標記", "每幀毫秒", "辨識引擎", "深度模型", "鏡頭俯仰度",
+                  "AI碰撞機率", "觸發關卡", "判斷方式"];
     const type = { start: "開始", stop: "停止", alert: "警報", miss: "漏報", perf: "效能" };
     const cell = v => {
       const s = v == null ? "" : String(v);
@@ -103,7 +106,7 @@ export class FieldLog {
       return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
     };
     const rows = this.events.map(e => [time(e.t), e.s, type[e.type] || e.type, e.kind, e.text, e.obj, e.dir,
-      e.ttc, e.dist, e.age, e.fps, e.flag === "false" ? "誤報" : "", e.ms, e.engine, e.depth, e.pitch]);
+      e.ttc, e.dist, e.age, e.fps, e.flag === "false" ? "誤報" : "", e.ms, e.engine, e.depth, e.pitch, e.ai, e.gate, e.mode]);
     return "\uFEFF" + [head, ...rows].map(r => r.map(cell).join(",")).join("\r\n");   // BOM：Excel 才認得中文
   }
 

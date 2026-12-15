@@ -37,6 +37,7 @@ for (const fx of fixtures) {
       if (!j.raw || j.raw.some((v, i) => !close(v, e.raw[i]))) diffs.push("原始框序列");
       if (!j.mf || j.mf.some((v, i) => !close(v, e.mf[i]))) diffs.push(`數學特徵 JS ${j.mf?.map(v => v.toFixed(4))} Py ${e.mf.map(v => v.toFixed(4))}`);
       if (!close(j.r, e.r)) diffs.push(`r JS ${j.r} Py ${e.r}`);
+      if ((j.recent == null) !== (e.recent == null) || j.recent?.some((v, i) => !close(v, e.recent[i]))) diffs.push(`近 0.5 秒走向 JS ${j.recent} Py ${e.recent}`);
       if (!close(j.p, e.p)) diffs.push(`p JS ${j.p} Py ${e.p}`);
       for (const k of ["young", "hit", "urgent"]) if (j[k] !== e[k]) diffs.push(`${k} JS ${j[k]} Py ${e[k]}`);
       if (diffs.length) { bad++; if (bad <= 20) console.log(`✗ ${fx.clip} 軌跡${tid} t=${t}：${diffs.join("；")}`); }
@@ -47,5 +48,51 @@ for (const fx of fixtures) {
   if (!sameAlert) bad++;
   console.log(`${sameAlert ? "✓" : "✗"} ${fx.clip}：${matched} 幀；第一次警示 JS ${firstAlert} ／ Python ${fx.firstAlert}`);
 }
-console.log(bad ? `\n失敗：${bad} 處不一致（共 ${frames} 幀）` : `\n全部一致：${frames} 幀`);
+// 晃動補償：人站著走近、鏡頭左右轉動（畫面整個平移）。給了鏡頭位移後，AI 看到的框序列與數學特徵要跟鏡頭不動時相同
+{
+  const run = (pan, comp) => {
+    const judge = new HybridJudge(spec);
+    let last = null;
+    for (let i = 0; i < 30; i++) {
+      const t = i / 15, Z = 6 - 1.2 * t, h = 545 * 1.7 / Z, off = pan ? 40 * Math.sin(3 * t) : 0;   // 鏡頭左右晃 ±40 像素
+      const cx = 180 + off;                                     // 偵測框跟著畫面一起移動
+      const out = judge.update([{ trackId: 1, rawLabel: "person", box: [cx - h / 6, 320 - h / 2, cx + h / 6, 320 + h / 2], isPredicted: false }],
+                               t, 360, 640, 1.35, 0, comp ? { offsetX: off, offsetY: 0 } : null);
+      if (out.get(1).raw) last = out.get(1);
+    }
+    return last;
+  };
+  const still = run(false, false), shaky = run(true, true), noComp = run(true, false);
+  const dLand = Math.abs(still.mf[1] - shaky.mf[1]);
+  const ok = dLand < 1e-6 && Math.abs(still.p - shaky.p) < 0.05;
+  if (!ok) bad++;
+  console.log(`${ok ? "✓" : "✗"} 晃動補償：鏡頭晃 ±40 px｜落點 不晃 ${still.mf[1].toFixed(2)} m、晃＋補償 ${shaky.mf[1].toFixed(2)} m、`
+    + `晃沒補償 ${noComp.mf[1].toFixed(2)} m｜AI 機率 ${still.p.toFixed(2)}／${shaky.p.toFixed(2)}／${noComp.p.toFixed(2)}`);
+}
+// 解除（v2.6）：走近到 1.8 m 停下不動 → 停下後 1 秒內要解除；走近途中要有警示
+{
+  const judge = new HybridJudge(spec), states = [];
+  for (let i = 0; i < 90; i++) {
+    const t = i / 15, Z = Math.max(1.8, 6 - 1.2 * t), h = 545 * 1.7 / Z, foot = 320 + 545 * 1.35 / Z;   // 3.5 秒時停下
+    const out = judge.update([{ trackId: 1, rawLabel: "person", box: [180 - h / 6, foot - h, 180 + h / 6, Math.min(foot, 640)], isPredicted: false }], t, 360, 640, 1.35, 0);
+    states.push([t, out.get(1).confirmed]);
+  }
+  const ok = states.some(([t, c]) => t < 3.5 && c) && states.every(([t, c]) => t < 4.5 || !c);
+  if (!ok) bad++;
+  console.log(`${ok ? "✓" : "✗"} 站著不動解除：警示到 ${Math.max(...states.filter(s => s[1]).map(s => s[0])).toFixed(2)} 秒（3.50 秒停下）`);
+}
+// 警示分級：數學算得出 TTC 照 TTC（> 3 秒最多「注意」）；算不出來才用 AI 機率（≥0.85 停、≥0.60 危險、其餘注意）
+{
+  const judge = new HybridJudge(spec);
+  const cases = [[{ p: 0.9, ttc: 3.8 }, 3.0], [{ p: 0.9, ttc: 2.1 }, 2.1], [{ p: 0.9, ttc: null }, 1.8], [{ p: 0.7, ttc: null }, 2.4], [{ p: 0.4, ttc: null }, 3.0]];
+  let ok = true;
+  for (const [j, want] of cases) {
+    judge.update = () => new Map([[1, { ...j, hit: true, gate: "測試", confirmed: true }]]);
+    const r = judge.apply([{ trackId: 1, rawLabel: "person", box: [0, 0, 1, 1], ttcSec: Infinity }], 0, 360, 640, 1.35)[0];
+    if (Math.abs(r.ttcSec - want) > 1e-9) { ok = false; console.log(`  ✗ p=${j.p} TTC=${j.ttc} → ${r.ttcSec}（應為 ${want}）`); }
+  }
+  if (!ok) bad++;
+  console.log(`${ok ? "✓" : "✗"} 警示分級：5 種情況`);
+}
+console.log(bad ? `\n失敗：${bad} 處不一致（共 ${frames} 幀）` : `\n全部一致：${frames} 幀＋晃動補償測試`);
 process.exit(bad ? 1 : 0);

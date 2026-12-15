@@ -1,6 +1,6 @@
 // 離線快取：戶外常沒有網路，網頁檔案與 ONNX Runtime 存在手機裡，斷網也能重新開啟。
 // 模型檔由 js/ort.js 自己快取，這裡不重複存；自己的檔案優先用網路，改版後才拿得到新版。
-const CACHE = "heard-it-come-v1";
+const CACHE = "heard-it-come-v2";
 const ORT = "vendor/ort/";
 // 第一次開啟時這些檔案在 service worker 接管前就下載過了，不會經過下面的快取，要在安裝時自己存一份
 const PRECACHE = [
@@ -16,7 +16,7 @@ self.addEventListener("install", event => {
     const cache = await caches.open(CACHE);
     // 個別失敗（例如網路不穩）不影響安裝，用到時再存一次；舊版快取裡有的先拿來用，
     // 啟用時會刪掉舊快取，不能讓一次更新失敗就失去離線能力
-    const results = await Promise.allSettled(PRECACHE.map(url => cache.add(url)));
+    const results = await Promise.allSettled(PRECACHE.map(url => cache.add(new Request(url, { cache: "reload" }))));
     await Promise.allSettled(PRECACHE.map(async (url, i) => {
       if (results[i].status === "fulfilled") return;
       const older = await caches.match(url);
@@ -28,7 +28,7 @@ self.addEventListener("install", event => {
 self.addEventListener("activate", event => {
   event.waitUntil((async () => {
     for (const key of await caches.keys()) {
-      if (key.startsWith("blindnav-shell-") && key !== CACHE) await caches.delete(key);
+      if (key.startsWith("heard-it-come-") && key !== CACHE) await caches.delete(key);
     }
     await self.clients.claim();
   })());
@@ -55,7 +55,8 @@ self.addEventListener("fetch", event => {
       const hit = await cache.match(request);
       if (hit) return hit;
     }
-    const network = fetch(request).then(async response => {
+    // no-cache：每次都向網站確認有沒有新版，免得改版後 10 分鐘內拿到新模型配舊程式
+    const network = fetch(request, sameOrigin ? { cache: "no-cache" } : {}).then(async response => {
       if (response.status === 200 || response.type === "opaque") {
         // 空間不足存不進去，也不能讓已經成功的下載變成失敗
         await cache.put(request, response.clone()).catch(() => {});

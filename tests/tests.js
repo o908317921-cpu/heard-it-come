@@ -1887,10 +1887,19 @@ test("實測紀錄：警報與效能取樣記下鏡頭俯仰角，沒有感測�
   log.perf({ fps: 10, ms: 90, yolo: "wasm", depth: false, pitch: 2.06 });
   log.perf({ fps: 10, ms: 90, yolo: "wasm", depth: false });
   const lines = log.csv().split("\r\n");
-  assert(lines[0].endsWith(",深度模型,鏡頭俯仰度"), lines[0]);
-  assert(lines.some(l => l.includes(",警報,停,停,") && l.endsWith(",-3.1")), lines.join("\n"));
-  assert(lines.some(l => l.endsWith(",wasm,關,2.1")), lines.join("\n"));
-  assert(lines.some(l => l.endsWith(",wasm,關,")), "沒有俯仰角時最後一欄留空");
+  assert(lines[0].endsWith(",深度模型,鏡頭俯仰度,AI碰撞機率,觸發關卡,判斷方式"), lines[0]);
+  assert(lines.some(l => l.includes(",警報,停,停,") && l.includes(",-3.1,")), lines.join("\n"));
+  assert(lines.some(l => l.includes(",wasm,關,2.1,")), lines.join("\n"));
+  assert(lines.some(l => l.endsWith(",wasm,關,,,,")), "沒有俯仰角時該欄留空");
+});
+test("實測紀錄（Heard It Come）：警報記下混合系統的 AI 碰撞機率、觸發關卡與判斷方式", () => {
+  const log = new FieldLog(memoryStorage());
+  log.start();
+  log.alert("危險，正前方行人", "危險", { label: "行人", ttcSec: 2.2, hybrid: { p: 0.873, gate: "C 區：AI" } }, 10, 0);
+  log.alert("停，左前方行人", "停", { label: "行人", ttcSec: 1.2 }, 10, 0);       // 沒有混合判斷（模型沒載入）
+  const csv = log.csv();
+  assert(csv.includes(",0.87,C 區：AI,混合"), csv);
+  assert(csv.includes(",,,純數學"), csv);
 });
 
 export async function run(log, withModel) {
