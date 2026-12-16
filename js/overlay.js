@@ -5,6 +5,7 @@ import { alertLevelOf, isTrackOfInterest, speedDescription } from "./alerts.js";
 
 const MUTED = "#A0A0A0";
 const ARROW = "#00BEFF";
+const ROAD = "#1E6BFF";            // AI 預計路線
 const SPEED_LEVEL = { slow: "GREEN", medium: "ORANGE", fast: "RED" };
 
 function roundRect(ctx, x, y, w, h, r) {
@@ -70,6 +71,19 @@ function arrow(ctx, from, to, color, width) {
   ctx.lineTo(...to);
   ctx.lineTo(to[0] - head * Math.cos(angle + 0.5), to[1] - head * Math.sin(angle + 0.5));
   ctx.stroke();
+}
+
+// AI 預計路線：沿地面畫出來人接下來 2 秒會走的路（白邊讓它在亮、暗地面上都看得到）
+function drawRoad(ctx, pts) {
+  for (const [color, width] of [["#FFFFFF", 9], [ROAD, 5]]) {
+    ctx.strokeStyle = color; ctx.lineWidth = width; ctx.lineCap = ctx.lineJoin = "round";
+    ctx.beginPath();
+    ctx.moveTo(...pts[0]);
+    for (let i = 1; i < pts.length - 1; i++) ctx.quadraticCurveTo(...pts[i], (pts[i][0] + pts[i + 1][0]) / 2, (pts[i][1] + pts[i + 1][1]) / 2);
+    ctx.lineTo(...pts[pts.length - 1]);
+    ctx.stroke();
+  }
+  ctx.lineCap = "butt"; ctx.lineJoin = "miter";
 }
 
 // 「使用者行走路徑」：展示時能直接看到碰撞判斷的依據；開啟路徑自適應時跟著平均朝向移動
@@ -149,7 +163,9 @@ export function drawOverlay(ctx, w, h, allTracks, { pathCenterX = null, staticHa
     const foot = [Math.trunc((x1 + x2) / 2), Math.trunc(y2)];
     const hasTtc = ttcIsMeaningful(tr.ttcSec);
     // 椅子這類不會自己動的東西不畫箭頭：它在畫面裡「靠近」是因為使用者在走，畫箭頭會像椅子朝人衝過來
-    if (!C.OBSTACLE_CLASSES.includes(tr.rawLabel)) {
+    const road = tr.hybrid?.roadPx;
+    if (road?.length > 1) drawRoad(ctx, road);          // 有 AI 預計路線就不再畫直線箭頭
+    else if (!C.OBSTACLE_CLASSES.includes(tr.rawLabel)) {
       const end = motionArrowEndpoint(foot[0], foot[1], tr.relativeVx, tr.relativeVy, hasTtc ? tr.predictedPoint : foot);
       if (end[0] !== foot[0] || end[1] !== foot[1]) arrow(ctx, foot, end, ARROW, 3);
     }

@@ -1,4 +1,4 @@
-// Heard It Come：數學＋AI 混合碰撞判斷（決策規則 v2.6）。
+// Heard It Come：數學＋AI 混合碰撞判斷（決策規則 v3.0）。
 // 每一幀、每一個人：數學（1/h 回歸 TTC、x/h 落點、CPA、軌跡直線程度 r；腳被切掉時改用頭頂）與
 // AI（最近 1 秒原始框 → 梯度提升 → 校準後碰撞機率 p）同時計算，依決策表合併，再經確認才算會撞上。
 // 與離線驗證的 Python 程式（AI碰撞模型_市賽/程式/hybrid_system.py、train_final.py）逐行對應；
@@ -6,10 +6,26 @@
 // 模型與決策門檻來自 models/hybrid-model.json（由 程式/export_model.py 產生）。
 
 // ---------- 小工具（與 numpy 相同的定義） ----------
-function median(a) {
-  const s = Float64Array.from(a).sort(), n = s.length;
-  return n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2;
+// 只找中間的數（快速選擇），不整個排序：直線擬合每次要取幾百個斜率的中位數，是最花時間的地方。會打亂 v 的順序
+function medianOf(v, n) {
+  const k = n >> 1;
+  let lo = 0, hi = n - 1;
+  while (lo < hi) {
+    const pivot = v[(lo + hi) >> 1];
+    let i = lo, j = hi;
+    while (i <= j) {
+      while (v[i] < pivot) i++;
+      while (v[j] > pivot) j--;
+      if (i <= j) { const t = v[i]; v[i++] = v[j]; v[j--] = t; }
+    }
+    if (k <= j) hi = j; else if (k >= i) lo = i; else break;
+  }
+  if (n % 2) return v[k];
+  let below = v[0];                       // 偶數個：左半邊都 ≤ v[k]，取其中最大的
+  for (let i = 1; i < k; i++) if (v[i] > below) below = v[i];
+  return (below + v[k]) / 2;
 }
+function median(a) { return medianOf(Float64Array.from(a), a.length); }
 // np.interp：xs 遞增；超出範圍取端點值
 function interp(x, xs, ys) {
   if (x <= xs[0]) return ys[0];
@@ -20,18 +36,56 @@ function interp(x, xs, ys) {
   return dx > 0 ? ys[lo] + (ys[hi] - ys[lo]) * (x - xs[lo]) / dx : ys[hi];
 }
 // Theil–Sen：兩兩斜率的中位數；「現在的值」＝各點沿斜率推到最後時刻的中位數。回傳 [現在值, 斜率] 或 null
+let slopes = new Float64Array(1024);       // 共用的暫存，不用每次重新配置
 export function theilSen(ts, ys) {
-  const slopes = [];
-  for (let i = 0; i < ts.length; i++) for (let j = i + 1; j < ts.length; j++) {
+  const n = ts.length, last = ts[n - 1];
+  if (slopes.length < n * n / 2) slopes = new Float64Array(n * n);
+  let m = 0;
+  for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
     const dt = ts[j] - ts[i];
-    if (dt > 0) slopes.push((ys[j] - ys[i]) / dt);
+    if (dt > 0) slopes[m++] = (ys[j] - ys[i]) / dt;
   }
-  if (!slopes.length) return null;
-  const slope = median(slopes), last = ts[ts.length - 1];
-  return [median(ys.map((y, k) => y + slope * (last - ts[k]))), slope];
+  if (!m) return null;
+  const slope = medianOf(slopes, m);
+  for (let k = 0; k < n; k++) slopes[k] = ys[k] + slope * (last - ts[k]);
+  return [medianOf(slopes, n), slope];
 }
 
-const CLEAR_GATES = new Set(["站著不動", "正在轉開"]);   // v2.6：明確知道不會撞的理由，連續 0.2 秒就解除
+// 決策樹加總（不含 sigmoid）：碰撞模型與路線模型共用。所有樹接成連續的陣列，走訪時不用一直換物件
+function packTrees(m) {
+  const n = m.trees.reduce((a, t) => a + t.f.length, 0);
+  const p = { baseline: m.baseline, roots: [], f: new Int16Array(n), t: new Float64Array(n), l: new Int32Array(n), r: new Int32Array(n), v: new Float64Array(n) };
+  let base = 0;
+  for (const tr of m.trees) {
+    p.roots.push(base);
+    for (let i = 0; i < tr.f.length; i++) {
+      const q = base + i;
+      p.f[q] = tr.leaf[i] ? -1 : tr.f[i];               // −1＝葉子
+      p.t[q] = tr.t[i]; p.l[q] = base + tr.l[i]; p.r[q] = base + tr.r[i]; p.v[q] = tr.v[i];
+    }
+    base += tr.f.length;
+  }
+  return p;
+}
+function treeSum({ baseline, roots, f, t, l, r, v }, x) {
+  let s = baseline;
+  for (let i = 0; i < roots.length; i++) {
+    let k = roots[i];
+    while (f[k] >= 0) k = x[f[k]] <= t[k] ? l[k] : r[k];
+    s += v[k];
+  }
+  return s;
+}
+// 二次最小平方 y = a + b·x + c·x²，只回傳 c（路線模型用的加速度 ＝ 2c）
+function quadratic(xs, ys) {
+  const n = xs.length, mx = xs.reduce((a, b) => a + b) / n;
+  let s2 = 0, s3 = 0, s4 = 0, t0 = 0, t1 = 0, t2 = 0;
+  xs.forEach((x, i) => { const d = x - mx, q = d * d; s2 += q; s3 += q * d; s4 += q * q; t0 += ys[i]; t1 += d * ys[i]; t2 += q * ys[i]; });
+  const det = n * (s2 * s4 - s3 * s3) - s2 * s2 * s2;                 // 以平均值為中心：一次項總和為 0
+  return det ? (n * (s2 * t2 - s3 * t1) - s2 * s2 * t0) / det : 0;
+}
+
+const CLEAR_GATES = new Set(["站著不動", "距離沒變", "正在轉開"]);   // v2.6：明確知道不會撞的理由，連續 0.2 秒就解除
 const DANGER_TTC = 2.4;           // 「危險」等級（原系統 TTC_WARN_SEC）；只有 AI 判斷時用 p 對應等級
 
 export class HybridJudge {
@@ -39,10 +93,14 @@ export class HybridJudge {
   constructor(spec) {
     this.spec = spec;
     this.K = spec.const;
+    this.trees = packTrees(spec.model);
+    this.roadTrees = spec.path?.models.map(pair => pair.map(packTrees));
     this.hist = new Map();        // 軌跡編號 → [{t, x1, y1, x2, y2, predicted}]
     this.firstSample = new Map(); // 軌跡編號 → 第一次算得出樣本的時間（v2.1「剛出現」）
     this.streak = new Map();      // 軌跡編號 → 連續判定會撞上的時間
     this.clearSince = new Map();  // 軌跡編號 → 從什麼時候起連續「站著不動／正在轉開」（v2.6）
+    this.ground = new Map();      // 軌跡編號 → {hz 地平線估計, pts 地面位置}（v3.0 預計路線用；畫面座標都扣掉鏡頭位移）
+    this.steadyAt = new Map();    // 軌跡編號 → 最近一次判定「距離沒變」的時間（v2.7）；中間幾幀不能用時沿用
     this.confirmedAt = new Map(); // 軌跡編號 → 最近一次確認會撞上的時間（解除要連續 RELEASE_SEC 不危險）
   }
 
@@ -70,10 +128,16 @@ export class HybridJudge {
     return cols.flatMap(c => grid.map(g => interp(g, ts, c)));
   }
 
+  // 同一個時間窗的橫向 u＝x/h、距離 v＝f/h 與各自的直線擬合（judgeRules 與 straightness 共用，只算一次）
+  fit(win, W, f) {
+    const t = win.map(q => q.t), h = win.map(q => q.y2 - q.y1), x = win.map(q => (q.x1 + q.x2) / 2 - W / 2);
+    const u = x.map((v, i) => v / h[i]), v = h.map(q => f / q);
+    return { t, h, x, u, v, fu: theilSen(t, u), fv: theilSen(t, v) };
+  }
+
   // 框完整時：與原演算法相同的 TTC、落點、CPA、偏離角（collision_offline.judge_rules）
-  judgeRules(win, W, f, H) {
-    const t = win.map(q => q.t), xc = win.map(q => (q.x1 + q.x2) / 2 - W / 2), h = win.map(q => q.y2 - q.y1);
-    const fu = theilSen(t, xc.map((x, i) => x / h[i])), fv = theilSen(t, h.map(v => f / v)), fb = theilSen(t, xc.map(x => Math.atan(x / f)));
+  judgeRules(win, W, f, H, fit = this.fit(win, W, f)) {
+    const { t, x: xc, fu, fv } = fit, fb = theilSen(t, xc.map(x => Math.atan(x / f)));
     if (!fu || !fv || !fb) return null;
     const [u0, du] = fu, [v0, dv] = fv, db = fb[1];
     if (dv >= 0) return null;
@@ -97,11 +161,11 @@ export class HybridJudge {
     return { ttc, landing: land, cpa: Math.hypot(x0 + dx * sStar, z0 + dz * sStar), miss: Math.abs(land) / z0, lateral: x0 };
   }
 
-  // 最近 0.5 秒的走向（train_final.recent_motion，v2.6）：[靠近速度 m/s, 往外移的落點 m]；落點不是往外移時記 0，算不出來回傳 null
-  recentMotion(win, full, W, f, H, cam, horizonY) {
+  // 最近 sec 秒的 [[現在距離, 變化率], [現在橫向, 變化率]]（train_final.approach）；至少要有一半時間的資料
+  approach(win, full, W, f, H, cam, horizonY, sec, lateral = true) {
     const K = this.K, last = win[win.length - 1].t;
-    const idx = win.map((_, i) => i).filter(i => win[i].t > last - K.RECENT_SEC), q = idx.map(i => win[i]);
-    if (q.length < K.MIN_PTS || last - q[0].t < 0.5 * K.RECENT_SEC) return null;
+    const idx = win.map((_, i) => i).filter(i => win[i].t > last - sec), q = idx.map(i => win[i]);
+    if (q.length < K.MIN_PTS || last - q[0].t < 0.5 * sec) return null;
     let Z;
     if (idx.every(i => full[i])) Z = q.map(p => f * H / (p.y2 - p.y1));
     else {
@@ -110,20 +174,88 @@ export class HybridJudge {
       Z = d.map(v => f * (H - cam) / v);
     }
     const t = q.map(p => p.t);
-    const fz = theilSen(t, Z), fx = theilSen(t, q.map((p, i) => ((p.x1 + p.x2) / 2 - W / 2) * Z[i] / f));
-    if (!fz || !fx) return null;
-    const [z0, dz] = fz, [x0, dx] = fx, land = dz < 0 ? x0 + dx * z0 / -dz : 0;
-    return [-dz, land * dx > 0 ? Math.abs(land) : 0];
+    const fz = theilSen(t, Z);
+    if (!lateral) return fz && [fz];                        // 只要距離的變化率，橫向不用算
+    const fx = theilSen(t, q.map((p, i) => ((p.x1 + p.x2) / 2 - W / 2) * Z[i] / f));
+    return fz && fx ? [fz, fx] : null;
+  }
+
+  // 最近的走向（train_final.recent_motion）：[0.5 秒靠近速度, 往外移的落點, 2 秒靠近速度]；算不出來的那一項為 null
+  recentMotion(...args) {
+    const near = this.approach(...args, this.K.RECENT_SEC), far = this.approach(...args, this.K.STEADY_SEC, false);
+    const steady = far ? -far[0][1] : null;
+    if (!near) return far ? [null, 0, steady] : null;       // 很近時框常被切到，0.5 秒湊不到 3 幀
+    const [[z0, dz], [x0, dx]] = near, land = dz < 0 ? x0 + dx * z0 / -dz : 0;
+    return [-dz, land * dx > 0 ? Math.abs(land) : 0, steady];
+  }
+  // v2.7 距離沒變（跟在別人後面走）：2 秒平均幾乎沒靠近（hybrid_system.is_steady）
+  isSteady(recent) {
+    return recent != null && recent[2] != null && recent[2] < this.K.STILL_MPS;
+  }
+
+  // ---------- v3.0 預計路線（predict_path.py、path_fusion.py） ----------
+  // 這一幀的框 → 地面位置；頭頂法的地平線由最近 1 秒全身可見的框反推（review_timeline.ground_points）
+  addGround(id, p, W, Hf, f, H, cam, horizonY) {
+    const E = this.K.EDGE, g = this.ground.get(id) ?? { hz: [], pts: [] };
+    this.ground.set(id, g);
+    const h = p.y2 - p.y1, xw = (p.x1 + p.x2) / 2 - W / 2 - p.ox;
+    let Z;
+    if (p.y2 < Hf - E) {
+      g.hz.push({ t: p.t, y: p.y1 - p.oy + (H - cam) / H * h });
+      Z = f * H / h;
+    } else {
+      let near = g.hz.filter(q => q.t > p.t - 1);
+      if (!near.length) near = g.hz.slice(-5);
+      const d = (near.length ? median(near.map(q => q.y)) : horizonY - p.oy) - (p.y1 - p.oy);
+      if (d <= 5 || H - cam < 0.1) return false;
+      Z = f * (H - cam) / d;
+    }
+    g.pts.push({ t: p.t, xw, Z });
+    while (g.hz.length > 5 && g.hz[0].t < p.t - 2) g.hz.shift();
+    while (g.pts[0].t < p.t - 2) g.pts.shift();
+    return true;
+  }
+  // 最近 1 秒的地面位置 → {now, path：0.5、1、1.5、2 秒後的 [橫向, 前方]（公尺）}；資料不足回傳 null
+  predictPath(id, t, W, f, offX) {
+    const P = this.spec.path, w = (this.ground.get(id)?.pts ?? []).filter(q => q.t > t - 1);
+    if (w.length < 5 || w[w.length - 1].t - w[0].t < 0.5) return null;
+    const s = w.map(q => q.t - t), X = w.map(q => (q.xw + offX) * q.Z / f), Z = w.map(q => q.Z);
+    const [x0, vx] = theilSen(s, X), [z0, vz] = theilSen(s, Z);
+    const clip = v => Math.min(Math.max(v, -3), 3), grid = Array.from({ length: P.steps }, (_, i) => -1 + i / (P.steps - 1));
+    const rx = X.map((v, i) => v - (x0 + vx * s[i])), rz = Z.map((v, i) => v - (z0 + vz * s[i]));
+    const feat = [z0, vx, vz, clip(2 * quadratic(s, X)), clip(2 * quadratic(s, Z)), -s[0],
+                  ...grid.map(g => interp(g, s, rx)), ...grid.map(g => interp(g, s, rz))];
+    const path = P.horizons.map((h, k) => [x0 + vx * h + treeSum(this.roadTrees[k][0], feat), z0 + vz * h + treeSum(this.roadTrees[k][1], feat)]);
+    return { now: [x0, z0], path };
+  }
+  // 預計路線 → [幾秒後進圈（不會＝4）, 3 秒內最近距離, 那時的橫向距離]；算不出路線時都是 4（path_fusion.path_numbers）
+  pathNumbers(road) {
+    if (!road) return [4, 4, 4];
+    const P = this.spec.path, { now, path } = road, n = path.length, a = path[n - 2], b = path[n - 1];
+    const u = [0, ...P.horizons, 3], q = [now, ...path, [b[0] + (b[0] - a[0]) * 2, b[1] + (b[1] - a[1]) * 2]];
+    const qx = q.map(v => v[0]), qz = q.map(v => v[1]);
+    let enter = 4, best = Infinity, side = 4;
+    for (let i = 0; i <= 60; i++) {
+      const t = i * 0.05, x = interp(t, u, qx), d = Math.hypot(x, interp(t, u, qz));
+      if (d <= P.radius && enter === 4) enter = t;
+      if (d < best) { best = d; side = Math.abs(x); }
+    }
+    return [enter, Math.min(best, 4), Math.min(side, 4)];
+  }
+  // 預計路線投影到畫面地面上（給疊圖用）：[[x, y], …]，從腳下開始
+  pathOnScreen(id, road, W, f, cam, horizonY, offY) {
+    const hz = (this.ground.get(id)?.hz ?? []).slice(-15);
+    const y0 = hz.length ? median(hz.map(q => q.y)) + offY : horizonY;
+    return [road.now, ...road.path].filter(([, Z]) => Z > 0.8).map(([X, Z]) => [W / 2 + f * X / Z, y0 + f * cam / Z]);
   }
 
   // 軌跡直線程度 r＝殘差穩健標準差 ÷ 正常抖動（v 與 u 取大者）
-  straightness(win, W, f) {
-    const K = this.K, t = win.map(q => q.t), h = win.map(q => q.y2 - q.y1), x = win.map(q => (q.x1 + q.x2) / 2 - W / 2);
+  straightness(win, W, f, fitted = this.fit(win, W, f)) {
+    const K = this.K, { t, h, x, u, v, fu, fv } = fitted;
     const last = t[t.length - 1], hm = median(h), xm = median(x.map(Math.abs));
     let out = 0;
-    for (const [series, sig] of [[h.map(v => f / v), f * K.SIG_H_PX / hm ** 2],
-                                 [x.map((v, i) => v / h[i]), Math.hypot(K.SIG_X_PX / hm, xm * K.SIG_H_PX / hm ** 2)]]) {
-      const fit = theilSen(t, series);
+    for (const [series, fit, sig] of [[v, fv, f * K.SIG_H_PX / hm ** 2],
+                                 [u, fu, Math.hypot(K.SIG_X_PX / hm, xm * K.SIG_H_PX / hm ** 2)]]) {
       if (!fit) return null;
       const res = series.map((s, i) => s - (fit[0] + fit[1] * (t[i] - last)));
       const mr = median(res);
@@ -133,13 +265,7 @@ export class HybridJudge {
   }
 
   predict(raw) {
-    const m = this.spec.model;
-    let s = m.baseline;
-    for (const tr of m.trees) {
-      let k = 0;
-      while (!tr.leaf[k]) k = raw[tr.f[k]] <= tr.t[k] ? tr.l[k] : tr.r[k];
-      s += tr.v[k];
-    }
+    const s = treeSum(this.trees, raw);
     const c = this.spec.calibrator, p0 = 1 / (1 + Math.exp(-s));
     if (c.type === "platt") {        // Platt 校準：p = 1/(1+exp(−(a·logit(raw)+b)))
       const q = Math.min(Math.max(p0, c.eps), 1 - c.eps);
@@ -158,7 +284,8 @@ export class HybridJudge {
     if (ttc != null && ttc <= K.SAFETY_TTC && (L <= this.hitRadius(ttc) || p >= K.P_LOW)) return [true, "安全網"];
     // v2.6：安全網之後，最近 0.5 秒的走向可否決落後的 1 秒時間窗
     if (recent) {
-      if (recent[0] < K.STILL_MPS && (ttc == null || ttc > K.WARN_TTC)) return [false, "站著不動"];
+      if (recent[0] != null && recent[0] < K.STILL_MPS && (ttc == null || ttc > K.WARN_TTC)) return [false, "站著不動"];
+      if (this.isSteady(recent) && (ttc == null || ttc > K.WARN_TTC)) return [false, "距離沒變"];
       if (recent[1] > K.ZONE_C) return [false, "正在轉開"];
     }
     // v2.3：數學算得出軌跡又很直時，「沒在靠近」很可信，AI 要極有把握才推翻
@@ -183,15 +310,16 @@ export class HybridJudge {
   sample(rows, W, Hf, f, H, cam, horizonY, offNow = [0, 0]) {
     const K = this.K, p = rows[rows.length - 1];
     if (!this.usableNear(p, W)) return null;
-    const win = rows.filter(q => this.usableNear(q, W) && q.t > p.t - K.WINDOW);
-    const full = win.map(q => this.usable(q, W, Hf));
-    const meas = win.map(q => { const dx = offNow[0] - q.ox, dy = offNow[1] - q.oy;
+    const all = rows.filter(q => this.usableNear(q, W) && q.t > p.t - K.STEADY_SEC), allFull = all.map(q => this.usable(q, W, Hf));
+    const allMeas = all.map(q => { const dx = offNow[0] - q.ox, dy = offNow[1] - q.oy;
         return { ...q, x1: q.x1 + dx, x2: q.x2 + dx, y1: q.y1 + dy, y2: q.y2 + dy }; });
+    const meas = allMeas.filter(q => q.t > p.t - K.WINDOW), full = allFull.slice(-meas.length);
     if (meas.length < K.MIN_PTS) return null;
     let feat, r, hRatio;
     if (full.every(Boolean)) {
-      feat = this.judgeRules(meas, W, f, H);
-      r = this.straightness(meas, W, f);
+      const fitted = this.fit(meas, W, f);
+      feat = this.judgeRules(meas, W, f, H, fitted);
+      r = this.straightness(meas, W, f, fitted);
       hRatio = (p.y2 - p.y1) / Hf;
     } else {
       feat = this.judgeTop(meas, W, f, H, cam, horizonY);
@@ -203,7 +331,7 @@ export class HybridJudge {
          Math.min(feat.miss, 1), Math.min(Math.abs(feat.lateral), 3), hRatio]
       : [0, 3, 3, 1, 3, hRatio];
     return { raw: this.rawSequence(meas, p.t, W, Hf), mf, r, ttc: feat ? feat.ttc : null,
-             recent: this.recentMotion(meas, full, W, f, H, cam, horizonY) };
+             recent: this.recentMotion(allMeas, allFull, W, f, H, cam, horizonY) };
   }
 
   // 每一幀呼叫一次。tracks：[{trackId, rawLabel, box:[x1,y1,x2,y2], isPredicted}]；
@@ -225,8 +353,14 @@ export class HybridJudge {
       rows.push({ t: now, x1, y1, x2, y2, ox: off[0], oy: off[1], predicted: !!tr.isPredicted });
       this.hist.set(id, rows);
       const s = this.sample(rows, W, Hf, f, H, cam, horizonY, off);
+      let road = null;
+      if (this.spec.path && tr.rawLabel === "person" && this.usableNear(rows[rows.length - 1], W)
+          && this.addGround(id, rows[rows.length - 1], W, Hf, f, H, cam, horizonY)) road = this.predictPath(id, now, W, f, off[0]);
+      if (s && this.spec.path) s.raw = s.raw.concat(this.pathNumbers(road));
       let wasConfirmed = this.confirmedAt.has(id) && now - this.confirmedAt.get(id) <= HybridJudge.RELEASE_SEC;
-      if (!s) { out.set(id, { p: null, hit: false, gate: null, urgent: false, young: false, confirmed: wasConfirmed, ttc: null }); continue; }
+      if (s?.recent?.[2] != null) { if (this.isSteady(s.recent)) this.steadyAt.set(id, now); else this.steadyAt.delete(id); }
+      const steady = now - (this.steadyAt.get(id) ?? -Infinity) <= K.STEADY_SEC;
+      if (!s) { out.set(id, { steady, p: null, hit: false, gate: null, urgent: false, young: false, confirmed: wasConfirmed, ttc: null }); continue; }
       if (!this.firstSample.has(id)) this.firstSample.set(id, now);
       const young = now - this.firstSample.get(id) < K.YOUNG_SEC;
       const p = this.predict(s.raw);
@@ -244,12 +378,12 @@ export class HybridJudge {
       const need = urgent ? K.CONFIRM_URGENT : K.CONFIRM_SEC;
       const confirmedNow = hit && st.length >= K.CONFIRM_HITS && st[st.length - 1] - st[0] >= need - 1e-9;
       if (confirmedNow) this.confirmedAt.set(id, now);
-      out.set(id, { p, hit, gate, urgent, young, confirmed: confirmedNow || wasConfirmed, confirmedNow, ttc: s.ttc, raw: s.raw, mf: s.mf, r: s.r, recent: s.recent });
+      out.set(id, { road, roadPx: road && this.pathOnScreen(id, road, W, f, cam, horizonY, off[1]), steady, p, hit, gate, urgent, young, confirmed: confirmedNow || wasConfirmed, confirmedNow, ttc: s.ttc, raw: s.raw, mf: s.mf, r: s.r, recent: s.recent });
     }
     for (const id of [...this.hist.keys()]) {          // 太久沒看到的軌跡丟掉
       const rows = this.hist.get(id);
       if (!seen.has(id) && now - rows[rows.length - 1].t > 2 * K.WINDOW) {
-        for (const m of [this.hist, this.firstSample, this.streak, this.clearSince, this.confirmedAt]) m.delete(id);
+        for (const m of [this.hist, this.firstSample, this.streak, this.clearSince, this.ground, this.steadyAt, this.confirmedAt]) m.delete(id);
       }
     }
     return out;
@@ -262,7 +396,7 @@ export class HybridJudge {
     for (const r of results) {
       const j = judged.get(r.trackId);
       if (!j) continue;              // 不是行人／車輛：照原本的數學判斷
-      r.hybrid = { p: j.p, hit: j.hit, gate: j.gate, confirmed: j.confirmed };
+      r.hybrid = { p: j.p, hit: j.hit, gate: j.gate, confirmed: j.confirmed, steady: j.steady, roadPx: j.roadPx };
       r.inCollisionZone = j.confirmed;
       if (!j.confirmed) continue;
       // 分級：數學算得出 TTC 就照 TTC（> 3 秒的提早警示最多到「注意」，決策規則 6.1）；算不出來才用 AI 機率（6.2）

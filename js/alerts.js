@@ -85,6 +85,7 @@ export class AlertEngine {
     this.alarmLevel = each("far");
     this.alarmSince = each(null);     // 這次警報（或上次又靠近）的時間
     this.alarmSeen = Object.fromEntries(AlertEngine.KINDS.map(k => [k, new Set()]));  // 這次警報看過的物體
+    this.nearSince = new Map();       // 追蹤編號 → [第一次「過近」的時間, 最後看到的時間]（跟隨時只提醒一次用）
     this.alarmClosest = each(Infinity);
     this.alarmRepeats = each(0);
     this.lastAlarmOn = -Infinity;
@@ -138,6 +139,11 @@ export class AlertEngine {
     return kind !== "speed" && this.alarmSince[kind] != null
       && ts - this.alarmSince[kind] >= C.ALARM_SETTLED_SEC
       && Number.isFinite(this.alarmClosest[kind]);
+  }
+
+  // 跟在別人後面走：人很近，但距離一直沒變。提醒過就不再響（「即將撞上」不受影響）
+  followedLong(tr, ts) {
+    return !!tr.hybrid?.steady && ts - (this.nearSince.get(tr.trackId)?.[0] ?? ts) >= C.ALARM_STEADY_SEC;
   }
 
   // 近 LOW_FPS_HOLD_SEC 秒的實際處理幀率
@@ -223,10 +229,15 @@ export class AlertEngine {
     // 朝使用者靠近的「很快」不另外報：那就是「注意／危險／停」，再多一種說法只會搶話（人多時也最容易亂報）
     const speedMatters = tr => tr.speedSource === "lateral"
       && (!Number.isFinite(tr.distanceM) || tr.distanceM <= C.SPEED_ALERT_MAX_M);
+    for (const tr of tracks) {
+      const seen = this.nearSince.get(tr.trackId);
+      if (seen) seen[1] = ts; else if (tr.proximityLevel === "RED") this.nearSince.set(tr.trackId, [ts, ts]);
+    }
+    for (const [id, seen] of this.nearSince) if (ts - seen[1] > C.CLEAR_AFTER_SEC) this.nearSince.delete(id);
     const alarmSources = {
       // 已經判定「過近」的物體，距離不明時至少用「近」的節奏
       // 最近的最危險；只看佔畫面比例的話，遠處的公車會蓋過被切到一半的近人
-      proximity: [onCourse.filter(tr => tr.proximityLevel === "RED"),
+      proximity: [onCourse.filter(tr => tr.proximityLevel === "RED" && !this.followedLong(tr, ts)),
                   tr => (Number.isFinite(tr.distanceM) ? -tr.distanceM : -1e6) + tr.occupancyRatio * 1e-3,
                   trackLog(proximityText), trackSay(proximityText),
                   tr => BEEP_LEVELS[Math.max(levelIndex(beepLevel(tr.distanceM)), levelIndex("near"))]],

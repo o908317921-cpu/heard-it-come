@@ -14,7 +14,7 @@ import { HazardDetector } from "../js/detector.js";
 // 左右看得到的範圍變成半邊 37°（直拿只有約 29°），「佔畫面高度幾成」的門檻代表的距離也不同。
 // 鏡頭就是設定裡的焦距（已用實拍校正）。每次 runOnce 重讀，回歸測試才能換回舊的鏡頭和畫面
 // headOutShoulder：人的中心（頭）跑出畫面左右邊時，框的上緣是肩膀不是頭頂（實拍 IMG_4571 的灰帽T，11-29 加入）
-export const FRAME = { w: 480, h: 640, headOutShoulder: true };
+export const FRAME = { w: 480, h: 640, headOutShoulder: true, hybrid: null };   // hybrid：models/hybrid-model.json 的內容；null＝純數學
 let W = FRAME.w, H = FRAME.h, F = focalPx(W, H);
 export const NOISE = { edgePx: 0.5, edgeRatio: 0.0147, footRatio: 0.024, dropout: 0.01, glitch: 0.005, pitchDeg: 2.5, yawDeg: 3, stepHz: 1.8 };
 // 「加倍雜訊」（壓力測試）：實測值全部乘 2（陰天、晚上、手抖得比較厲害時）。報告的壓力數據和回歸測試都用這一組，只在這裡改
@@ -59,8 +59,22 @@ export const EXTRA = [
   // 實拍 IMG_4571 的灰帽T：從右前方很近處斜切進畫面，頭比身體晚進來、腳又在畫面下緣外，最後從面前 1.3 m 經過（不會撞上）
   { name: "右前方很近處斜切進畫面（頭晚進來）", kind: "walker", x0: 1.6, z0: 1.8, vx: -1.0, vz: -0.3, u: 0 },
 ];
+// 跟隨（12/15 使用者實測回報：跟在別人後面走會一直響）。前三個應該安靜，後兩個前面的人突然停下、必須警示
+export const FOLLOWING = [
+  { name: "跟在 1 m 後面走", kind: "walker", x0: 0.1, z0: 1.0, vx: 0, vz: 0, u: 1.2, follow: { ampM: 0.15, periodSec: 5 }, sec: 30 },
+  { name: "跟在 1.5 m 後面走", kind: "walker", x0: 0.1, z0: 1.5, vx: 0, vz: 0, u: 1.2, follow: { ampM: 0.2, periodSec: 5 }, sec: 30 },
+  { name: "跟在 2.5 m 後面走", kind: "walker", x0: 0.1, z0: 2.5, vx: 0, vz: 0, u: 1.2, follow: { ampM: 0.3, periodSec: 6 }, sec: 30 },
+  { name: "跟在 1.5 m，前面的人突然停下", kind: "walker", x0: 0.1, z0: 1.5, vx: 0, vz: 0, u: 1.2, follow: { ampM: 0.2, periodSec: 5, leaderStopsAt: 8 } },
+  { name: "跟在 2.5 m，前面的人突然停下", kind: "walker", x0: 0.1, z0: 2.5, vx: 0, vz: 0, u: 1.2, follow: { ampM: 0.3, periodSec: 6, leaderStopsAt: 8 } },
+];
 // 前方距離；有 stopZ 的物體走到那裡就停下（使用者站著不動時）
 function zAt(s, t) {
+  // 跟在別人後面走：距離在 z0 附近忽遠忽近（兩人步伐不同）；leaderStopsAt 之後前面的人停下，我照 u 繼續走近
+  if (s.follow) {
+    const sway = u => s.follow.ampM * Math.sin(2 * Math.PI * u / s.follow.periodSec);
+    const stop = s.follow.leaderStopsAt ?? Infinity;
+    return t < stop ? s.z0 + sway(t) : s.z0 + sway(stop) - s.u * (t - stop);
+  }
   const z = s.z0 + (s.vz - s.u) * t;
   return s.stopZ != null ? Math.max(s.stopZ, z) : z;
 }
@@ -124,7 +138,8 @@ export async function runOnce(s, fps, seed, onFrame = null) {   // onFrame(t, tr
   [W, H] = [FRAME.w, FRAME.h];
   [frame.width, frame.height, F] = [W, H, focalPx(W, H)];
   const r = rng(seed), yolo = new SimYolo(), det = new HazardDetector(yolo, null);
-  const tc = truth(s), end = (tc ?? 12) + 0.3, first = { NOTICE: null, DANGER: null, STOP: null }, ttcErr = [];
+  if (FRAME.hybrid) det.useHybrid(FRAME.hybrid);
+  const tc = truth(s), end = (tc ?? s.sec ?? 12) + 0.3, first = { NOTICE: null, DANGER: null, STOP: null }, ttcErr = [];
   const t0 = r() / fps;   // 起始相位錯開
   for (let k = 0; ; k++) {
     const t = t0 + k / fps;
