@@ -360,7 +360,7 @@ export class HazardDetector {
       const height = Math.max(1, y2 - y1);
       let distanceSpeedCmS = 0, approachState = "stable";
       let smoothSpeed, growthRefArea, growthRefTime, debounceCnt, prevState, usedArea, displayMask;
-      let stableArea, stableMask, trajHistory, lastSeen, maskRejects = 0, jumpCount = prev ? prev.jumpCount : 0, skipSample = false;
+      let stableArea, stableMask, trajHistory, lastSeen, maskRejects = 0, jumpCount = prev ? prev.jumpCount : 0, skipSample = false, trackRestarted = false, hidden = false;
       // 框的大小跟上一次差太多（高或寬）：多半是這一幀框錯了，面積、距離分級也不能照這一幀算
       const lastSample = prev && !isPredicted ? prev.trajHistory[prev.trajHistory.length - 1] : null;
       const allowed = C.SCALE_JUMP_PER_SEC * (lastSample ? now - lastSample[0] : 0);
@@ -413,12 +413,13 @@ export class HazardDetector {
       // 人多時的兩種假靠近：被前面的人擋住（框忽大忽小）、追蹤把兩個人搞混（框高瞬間跳變）。都不是真的靠近
       const occludedByFront = current.some(other => other !== det && !other.predicted
         && other.box[3] > y2 + 4 && overlapRatio(det.box, other.box) > C.OCCLUDED_OVERLAP_RATIO);
+      hidden = occludedByFront;
       if (!isPredicted && !occludedByFront) {
         const last = trajHistory[trajHistory.length - 1];
         // 框的大小跟上一次差太多：多半是這一幀框錯了（兩個人被框成一個、只框到半個人），這個樣本不要。
         // 連續好幾次都這樣才是真的變了（追蹤換了人、從遮擋後走出來）：舊軌跡作廢，從這裡重新開始
         jumpCount = jumped ? (prev ? prev.jumpCount : 0) + 1 : 0;
-        if (jumpCount >= C.SCALE_JUMP_CONFIRM) { trajHistory = []; jumpCount = 0; }
+        if (jumpCount >= C.SCALE_JUMP_CONFIRM) { trajHistory = []; jumpCount = 0; trackRestarted = true; }
         skipSample = jumped && trajHistory.length > 0;
         const sidesNow = truncationSides(det.box, w, h);
         // 只被左或右邊切到：用沒被切的那一邊推回中心（第 10 欄，給與尺度無關的落點用）
@@ -663,6 +664,7 @@ export class HazardDetector {
         speedPctS, speedSource, speedLevel, ttcSec: heldTtc, predictedPoint, inCollisionZone: zoneConfirmed, onCourse,
         collisionProbability: probability, predictedOffsetPx: predictedPoint[0] - pathCenterX,
         vx, vy, relativeVx, relativeVy, distanceCm: fusedM * 100, distanceSpeedCmS, approachState, proximityLevel,
+        badSample: skipSample || hidden, trackRestarted,      // 給混合系統：這一幀的框不可信／追蹤換了人
         isPredicted, ageSec: now - (prev ? prev.firstSeen : now), distanceM: fusedM, distanceAgrees, occluded, truncated: [...truncated].sort(),
         ttcSource, groundVector: ground && { x: ground.x, z: ground.z, vx: ground.vx, vz: ground.vz, missM: ground.missM },
       });

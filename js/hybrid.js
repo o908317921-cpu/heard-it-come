@@ -349,8 +349,13 @@ export class HybridJudge {
       const id = tr.trackId;
       seen.add(id);
       const [x1, y1, x2, y2] = tr.box;
+      // 偵測器發現追蹤換了人（框連續突然變大變小）：舊軌跡作廢，當成剛出現的人。
+      // 不這樣做，兩人交錯時框黏在一起或編號跳到別人身上，會被算成「以每秒十幾公尺衝過來」
+      if (tr.trackRestarted) for (const m of [this.hist, this.firstSample, this.streak, this.clearSince, this.ground, this.steadyAt]) m.delete(id);
       const rows = (this.hist.get(id) ?? []).filter(q => q.t > now - 2 * K.WINDOW);
-      rows.push({ t: now, x1, y1, x2, y2, ox: off[0], oy: off[1], predicted: !!tr.isPredicted });
+      // 上一幀被畫面邊緣切到時，框突然變大是因為整個人走進畫面，不是框錯
+      const before = rows[rows.length - 1], bad = !!tr.badSample && !!before && this.usableNear({ ...before, predicted: false }, W);
+      rows.push({ t: now, x1, y1, x2, y2, ox: off[0], oy: off[1], predicted: !!tr.isPredicted || bad });
       this.hist.set(id, rows);
       const s = this.sample(rows, W, Hf, f, H, cam, horizonY, off);
       let road = null;
@@ -397,6 +402,9 @@ export class HybridJudge {
       const j = judged.get(r.trackId);
       if (!j) continue;              // 不是行人／車輛：照原本的數學判斷
       r.hybrid = { p: j.p, hit: j.hit, gate: j.gate, confirmed: j.confirmed, steady: j.steady, roadPx: j.roadPx };
+      // 這一幀框被左右或上緣切到，混合系統沒有樣本：沿用原本純數學的判斷（它會處理貼邊的框），不能蓋成「不會撞」。
+      // 否則斜向走來、一直貼著畫面邊緣的人會漏報。跟隨中（距離沒變）的人除外
+      if (j.p == null && !j.confirmed && !j.steady) continue;
       r.inCollisionZone = j.confirmed;
       if (!j.confirmed) continue;
       // 分級：數學算得出 TTC 就照 TTC（> 3 秒的提早警示最多到「注意」，決策規則 6.1）；算不出來才用 AI 機率（6.2）

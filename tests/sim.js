@@ -23,7 +23,7 @@ export const STRESS_NOISE = { edgePx: 1, edgeRatio: 0.0294, footRatio: 0.048, dr
 // 物體：類別、真實高、寬（公尺）。小孩用 person 類別但只有 1.1 m 高（偵測器以為是 1.7 m）
 const KINDS = {
   walker: ["person", 1.7, 0.5], child: ["person", 1.1, 0.35],
-  bike: ["bicycle", 1.0, 0.6], scooter: ["motorcycle", 1.1, 0.7],
+  bike: ["bicycle", 1.0, 0.6], scooter: ["motorcycle", 1.1, 0.7], car: ["car", 1.5, 1.8],
 };
 // x0/z0：起點（相對使用者，公尺）；vx/vz：物體自己的速度；u：使用者往前走的速度
 export const SCENARIOS = [
@@ -66,6 +66,16 @@ export const FOLLOWING = [
   { name: "跟在 2.5 m 後面走", kind: "walker", x0: 0.1, z0: 2.5, vx: 0, vz: 0, u: 1.2, follow: { ampM: 0.3, periodSec: 6 }, sec: 30 },
   { name: "跟在 1.5 m，前面的人突然停下", kind: "walker", x0: 0.1, z0: 1.5, vx: 0, vz: 0, u: 1.2, follow: { ampM: 0.2, periodSec: 5, leaderStopsAt: 8 } },
   { name: "跟在 2.5 m，前面的人突然停下", kind: "walker", x0: 0.1, z0: 2.5, vx: 0, vz: 0, u: 1.2, follow: { ampM: 0.3, periodSec: 6, leaderStopsAt: 8 } },
+];
+// 車輛（12/17 加入：IMG_4573 走過路邊停車時誤報）。truth() 只看中心，車寬 1.8 m，x0 是車子中心的橫向距離
+export const VEHICLES = [
+  { name: "走過路邊停車 2 m", kind: "car", x0: 2.0, z0: 14, vx: 0, vz: 0, u: 1.2 },
+  { name: "走過路邊停車 2.5 m", kind: "car", x0: -2.5, z0: 14, vx: 0, vz: 0, u: 1.2 },
+  { name: "走過路邊停的機車 1.2 m", kind: "scooter", x0: 1.2, z0: 10, vx: 0, vz: 0, u: 1.2 },
+  { name: "對向來車從旁邊過 2.5 m", kind: "car", x0: -2.5, z0: 35, vx: 0, vz: -6, u: 1.2 },
+  { name: "車正面開過來", kind: "car", x0: 0.2, z0: 25, vx: 0, vz: -4, u: 1.0 },
+  { name: "車斜向開過來、會撞上", kind: "car", x0: -5, z0: 15, vx: 5 / 4.5, vz: -15 / 4.5 + 1.0, u: 1.0 },
+  { name: "機車斜向騎過來、會撞上", kind: "scooter", x0: 5, z0: 15, vx: -5 / 4, vz: -15 / 4 + 1.0, u: 1.0 },
 ];
 // 前方距離；有 stopZ 的物體走到那裡就停下（使用者站著不動時）
 function zAt(s, t) {
