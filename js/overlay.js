@@ -169,7 +169,7 @@ export function drawOverlay(ctx, w, h, allTracks, { pathCenterX = null, staticHa
       const end = motionArrowEndpoint(foot[0], foot[1], tr.relativeVx, tr.relativeVy, hasTtc ? tr.predictedPoint : foot);
       if (end[0] !== foot[0] || end[1] !== foot[1]) arrow(ctx, foot, end, ARROW, 3);
     }
-    if (hasTtc) {
+    if (hasTtc && !(road?.length > 1)) {                // 有藍線就不畫舊的直線落點，兩條指不同方向會搞混
       const [px, py] = tr.predictedPoint;
       const hit = tr.inCollisionZone ? C.LEVEL_COLORS.RED : MUTED;
       ctx.strokeStyle = hit; ctx.lineWidth = 1.5;
