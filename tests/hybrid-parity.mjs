@@ -72,6 +72,26 @@ for (const fx of fixtures) {
   console.log(`${ok ? "✓" : "✗"} 晃動補償：鏡頭晃 ±40 px｜落點 不晃 ${still.mf[1].toFixed(2)} m、晃＋補償 ${shaky.mf[1].toFixed(2)} m、`
     + `晃沒補償 ${noComp.mf[1].toFixed(2)} m｜AI 機率 ${still.p.toFixed(2)}／${shaky.p.toFixed(2)}／${noComp.p.toFixed(2)}`);
 }
+// 換手機（v3.2）：同一個人斜斜走來，用 4 種手機（畫面比例、鏡頭視角不同）看，AI 的碰撞機率要差不多。
+// 系統不知道是哪支手機（焦距一律當 545）。40 個比例完全和鏡頭無關；剩下的差異來自本來就要焦距才算得準的
+// 4 個距離數字（多近、預計路線的公尺數）。v3.1 的輸入是「佔畫面幾成」，廣角差 0.42；v3.2 降到 0.28。
+// shortcut: 上限 0.30 只鎖住目前的進步；手機能自動量出焦距（陀螺儀轉角對照畫面位移）後應降到 0.10
+{
+  const run = (W, z) => {
+    const judge = new HybridJudge(spec), ps = [];
+    for (let i = 0; i < 45; i++) {
+      const t = i / 15, Z = 7 - 1.3 * t, X = 0.8 - 0.25 * t, f = 545 * z, h = f * 1.7 / Z, cx = W / 2 + f * X / Z, foot = 320 + f * 1.35 / Z;
+      const out = judge.update([{ trackId: 1, rawLabel: "person", box: [cx - 0.15 * h, foot - h, cx + 0.15 * h, Math.min(foot, 639)], isPredicted: false }], t, W, 640, 1.35, 0);
+      if (out.get(1).p != null) ps.push(out.get(1).p);
+    }
+    return ps;
+  };
+  const base = run(360, 1), phones = [["3:4 畫面", 480, 1], ["廣角", 360, 0.8], ["長焦", 360, 1.25]];
+  const diffs = phones.map(([, W, z]) => { const ps = run(W, z), n = Math.min(ps.length, base.length); return Math.max(...ps.slice(-n).map((p, i) => Math.abs(p - base.slice(-n)[i]))); });
+  const ok = diffs.every(d => d < 0.3);
+  if (!ok) bad++;
+  console.log(`${ok ? "✓" : "✗"} 換手機：AI 機率和原本手機最多差 ${phones.map(([n], i) => `${n} ${diffs[i].toFixed(2)}`).join("、")}（上限 0.30）`);
+}
 // 解除（v2.6）：走近到 1.8 m 停下不動 → 停下後 1 秒內要解除；走近途中要有警示
 {
   const judge = new HybridJudge(spec), states = [];

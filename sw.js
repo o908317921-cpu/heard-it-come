@@ -1,6 +1,6 @@
 // 離線快取：戶外常沒有網路，網頁檔案與 ONNX Runtime 存在手機裡，斷網也能重新開啟。
 // 模型檔由 js/ort.js 自己快取，這裡不重複存；自己的檔案優先用網路，改版後才拿得到新版。
-const CACHE = "heard-it-come-v5";
+const CACHE = "heard-it-come-v6";
 const ORT = "vendor/ort/";
 // 第一次開啟時這些檔案在 service worker 接管前就下載過了，不會經過下面的快取，要在安裝時自己存一份
 const PRECACHE = [

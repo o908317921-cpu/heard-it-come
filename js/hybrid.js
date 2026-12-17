@@ -1,6 +1,6 @@
-// Heard It Come：數學＋AI 混合碰撞判斷（決策規則 v3.0）。
+// Heard It Come：數學＋AI 混合碰撞判斷（決策規則 v3.2）。
 // 每一幀、每一個人：數學（1/h 回歸 TTC、x/h 落點、CPA、軌跡直線程度 r；腳被切掉時改用頭頂）與
-// AI（最近 1 秒原始框 → 梯度提升 → 校準後碰撞機率 p）同時計算，依決策表合併，再經確認才算會撞上。
+// AI（最近 1 秒的框換成和鏡頭無關的比例＋預計路線 → 梯度提升 → 校準後碰撞機率 p）同時計算，依決策表合併，再經確認才算會撞上。
 // 與離線驗證的 Python 程式（AI碰撞模型_市賽/程式/hybrid_system.py、train_final.py）逐行對應；
 // tests/hybrid-parity.mjs 用同一批影片的原始框比對兩邊每一幀的結果。
 // 模型與決策門檻來自 models/hybrid-model.json（由 程式/export_model.py 產生）。
@@ -100,6 +100,7 @@ export class HybridJudge {
     this.streak = new Map();      // 軌跡編號 → 連續判定會撞上的時間
     this.clearSince = new Map();  // 軌跡編號 → 從什麼時候起連續「站著不動／正在轉開」（v2.6）
     this.ground = new Map();      // 軌跡編號 → {hz 地平線估計, pts 地面位置}（v3.0 預計路線用；畫面座標都扣掉鏡頭位移）
+    this.tops = new Map();        // 軌跡編號 → 全身可見的 [{t, h 框高, y 頭頂}]（v3.2 反推地平線；y 扣掉鏡頭位移）
     this.steadyAt = new Map();    // 軌跡編號 → 最近一次判定「距離沒變」的時間（v2.7）；中間幾幀不能用時沿用
     this.confirmedAt = new Map(); // 軌跡編號 → 最近一次確認會撞上的時間（解除要連續 RELEASE_SEC 不危險）
   }
@@ -111,21 +112,25 @@ export class HybridJudge {
     return K.R_NEAR + (K.R_FAR - K.R_NEAR) * a;
   }
 
-  usable(p, W, Hf) {
+  usable(p, W, Hf, bottomOnly = false) {
     const E = this.K.EDGE;
-    return !p.predicted && p.y1 > E && p.y2 < Hf - E && p.x1 > E && p.x2 < W - E;
+    return bottomOnly ? p.y2 < Hf - E : !p.predicted && p.y1 > E && p.y2 < Hf - E && p.x1 > E && p.x2 < W - E;
   }
   usableNear(p, W) {              // 腳被切掉可以（改用頭頂），頭頂與左右不行
     const E = this.K.EDGE;
     return !p.predicted && p.y1 > E && p.x1 > E && p.x2 < W - E;
   }
 
-  // 最近 1 秒的原始框 → 10 個時間點 × [中心橫向/寬−0.5, 上緣/高, 下緣/高, 框寬/寬] = 40 個數字
-  rawSequence(win, tNow, W, Hf) {
-    const K = this.K, ts = win.map(q => q.t), n = K.STEPS;
+  // v3.2 AI 的輸入（train_final.lens_free）：最近 1 秒在 10 個時間點的 4 種比例共 40 個數字，再加 2 個，和鏡頭視角、畫面比例、俯仰角都無關：
+  // 中心橫向÷框高、框高÷現在框高、頭頂移動÷現在框高、寬÷高。腳被切掉時框高由頭頂推：(地平線 − 頭頂)÷k
+  lensFree(win, full, tNow, W, hz, k, f, Hf) {
+    const K = this.K, ts = win.map(q => q.t), n = K.STEPS, y1 = win.map(q => q.y1);
     const grid = Array.from({ length: n }, (_, i) => tNow - K.WINDOW + K.WINDOW * i / (n - 1));
-    const cols = [win.map(q => (q.x1 + q.x2) / 2 / W - 0.5), win.map(q => q.y1 / Hf), win.map(q => q.y2 / Hf), win.map(q => (q.x2 - q.x1) / W)];
-    return cols.flatMap(c => grid.map(g => interp(g, ts, c)));
+    const h = full.every(Boolean) ? win.map(q => q.y2 - q.y1) : y1.map(y => Math.max((hz - y) / k, 5));
+    const hn = h[h.length - 1], yn = y1[y1.length - 1];
+    const cols = [win.map((q, i) => ((q.x1 + q.x2) / 2 - W / 2) / h[i]), h.map(v => v / hn), y1.map(y => (y - yn) / hn), win.map((q, i) => (q.x2 - q.x1) / h[i])];
+    // 另外 2 個：多近（現在框高÷焦距）、腳有沒有被切到。只看比例分不出 1 m 和 10 m，突然從很近冒出來的人會來不及警示
+    return cols.flatMap(c => grid.map(g => interp(g, ts, c))).concat([hn / f, win[win.length - 1].y2 >= Hf - K.EDGE ? 1 : 0]);
   }
 
   // 同一個時間窗的橫向 u＝x/h、距離 v＝f/h 與各自的直線擬合（judgeRules 與 straightness 共用，只算一次）
@@ -147,12 +152,12 @@ export class HybridJudge {
              miss: Math.abs(ttc * db), lateral: u0 * H };
   }
 
-  // 腳被切掉時：頭頂到地平線 d = f·(H − 鏡頭高)／Z（train_final.judge_top）。horizonY：地平線在畫面的位置
-  judgeTop(win, W, f, H, cam, horizonY) {
-    if (H - cam < 0.1) return null;
-    const d = win.map(q => horizonY - q.y1);
+  // 腳被切掉時：頭頂在地平線 hz 上方 d = f·gap／Z（train_final.judge_top）。gap：頭頂高出鏡頭幾公尺
+  judgeTop(win, W, f, H, hz, gap) {
+    if (gap < 0.1) return null;
+    const d = win.map(q => hz - q.y1);
     if (d.some(v => v < 5)) return null;
-    const t = win.map(q => q.t), Z = d.map(v => f * (H - cam) / v);
+    const t = win.map(q => q.t), Z = d.map(v => f * gap / v);
     const X = win.map((q, i) => ((q.x1 + q.x2) / 2 - W / 2) * Z[i] / f);
     const fz = theilSen(t, Z), fx = theilSen(t, X);
     if (!fz || !fx || fz[1] >= 0) return null;
@@ -161,17 +166,34 @@ export class HybridJudge {
     return { ttc, landing: land, cpa: Math.hypot(x0 + dx * sStar, z0 + dz * sStar), miss: Math.abs(land) / z0, lateral: x0 };
   }
 
+  // v3.2 地平線（train_final.horizon）：最近 2 秒有腳被切掉的框時，用最後一次全身可見之前 3 秒的框反推。
+  // 全身可見時頭頂 y = 地平線 − k·框高（k 因人而異但固定），所以不用知道身高、鏡頭高度、俯仰角。
+  // 反推不出來（框高變化不到 1.3 倍、k 太小）時退回俯仰角推的地平線、身高 1.7 − 鏡頭高。回傳 [hz（現在畫面座標）, gap]
+  horizon(id, recentRows, Hf, H, cam, horizonY, offY) {
+    const K = this.K, tops = this.tops.get(id);
+    if (tops?.length && recentRows.some(q => !this.usable(q, 0, Hf, true))) {
+      let q = [...tops].sort((a, b) => a.h - b.h || a.y - b.y);
+      const n = q.length;
+      if (n >= 5 && q[n - 1].h >= K.OWN_RANGE * q[0].h) {
+        if (n > K.OWN_MAX) q = Array.from({ length: K.OWN_MAX }, (_, i) => q[i === K.OWN_MAX - 1 ? n - 1 : Math.floor(i * ((n - 1) / (K.OWN_MAX - 1)))]);
+        const [end, slope] = theilSen(q.map(v => v.h), q.map(v => v.y));
+        if (slope <= -K.OWN_MIN_K) return [end - slope * q[q.length - 1].h + offY, -slope * H];
+      }
+    }
+    return [horizonY, H - cam];
+  }
+
   // 最近 sec 秒的 [[現在距離, 變化率], [現在橫向, 變化率]]（train_final.approach）；至少要有一半時間的資料
-  approach(win, full, W, f, H, cam, horizonY, sec, lateral = true) {
+  approach(win, full, W, f, H, hz, gap, sec, lateral = true) {
     const K = this.K, last = win[win.length - 1].t;
     const idx = win.map((_, i) => i).filter(i => win[i].t > last - sec), q = idx.map(i => win[i]);
     if (q.length < K.MIN_PTS || last - q[0].t < 0.5 * sec) return null;
     let Z;
     if (idx.every(i => full[i])) Z = q.map(p => f * H / (p.y2 - p.y1));
     else {
-      const d = q.map(p => horizonY - p.y1);
-      if (H - cam < 0.1 || Math.min(...d) < 5) return null;
-      Z = d.map(v => f * (H - cam) / v);
+      const d = q.map(p => hz - p.y1);
+      if (gap < 0.1 || Math.min(...d) < 5) return null;
+      Z = d.map(v => f * gap / v);
     }
     const t = q.map(p => p.t);
     const fz = theilSen(t, Z);
@@ -307,7 +329,7 @@ export class HybridJudge {
   // 晃動補償：被切到與否看原始框；計算用的框把「當時以來鏡頭轉了多少」扣回來，換算成現在這個畫面的位置，
   // 手持時鏡頭左右轉動就不會被當成人在橫向移動（腳架、離線訓練資料的位移為 0，結果不變）。
   // 不用行走方向（pathCenterX）平移：會不會撞看的是相對使用者身體的軌跡，與手機朝向無關；平移固定像素反而會算錯落點
-  sample(rows, W, Hf, f, H, cam, horizonY, offNow = [0, 0]) {
+  sample(rows, W, Hf, f, H, hz, gap, offNow = [0, 0]) {
     const K = this.K, p = rows[rows.length - 1];
     if (!this.usableNear(p, W)) return null;
     const all = rows.filter(q => this.usableNear(q, W) && q.t > p.t - K.STEADY_SEC), allFull = all.map(q => this.usable(q, W, Hf));
@@ -322,16 +344,16 @@ export class HybridJudge {
       r = this.straightness(meas, W, f, fitted);
       hRatio = (p.y2 - p.y1) / Hf;
     } else {
-      feat = this.judgeTop(meas, W, f, H, cam, horizonY);
+      feat = this.judgeTop(meas, W, f, H, hz, gap);
       r = null;
-      hRatio = H - cam >= 0.1 ? (horizonY - p.y1) * H / (H - cam) / Hf : 1.0;
+      hRatio = gap >= 0.1 ? (hz - p.y1) * H / gap / Hf : 1.0;
     }
     const mf = feat
       ? [Math.min(Math.max(1 / feat.ttc, 0), 2), Math.min(Math.abs(feat.landing), 3), Math.min(feat.cpa, 3),
          Math.min(feat.miss, 1), Math.min(Math.abs(feat.lateral), 3), hRatio]
       : [0, 3, 3, 1, 3, hRatio];
-    return { raw: this.rawSequence(meas, p.t, W, Hf), mf, r, ttc: feat ? feat.ttc : null,
-             recent: this.recentMotion(allMeas, allFull, W, f, H, cam, horizonY) };
+    return { raw: this.lensFree(meas, full, p.t, W, hz, Math.max(gap, 0.1) / H, f, Hf), mf, r, ttc: feat ? feat.ttc : null,
+             recent: this.recentMotion(allMeas, allFull, W, f, H, hz, gap) };
   }
 
   // 每一幀呼叫一次。tracks：[{trackId, rawLabel, box:[x1,y1,x2,y2], isPredicted}]；
@@ -351,13 +373,21 @@ export class HybridJudge {
       const [x1, y1, x2, y2] = tr.box;
       // 偵測器發現追蹤換了人（框連續突然變大變小）：舊軌跡作廢，當成剛出現的人。
       // 不這樣做，兩人交錯時框黏在一起或編號跳到別人身上，會被算成「以每秒十幾公尺衝過來」
-      if (tr.trackRestarted) for (const m of [this.hist, this.firstSample, this.streak, this.clearSince, this.ground, this.steadyAt]) m.delete(id);
+      if (tr.trackRestarted) for (const m of [this.hist, this.firstSample, this.streak, this.clearSince, this.ground, this.tops, this.steadyAt]) m.delete(id);
       const rows = (this.hist.get(id) ?? []).filter(q => q.t > now - 2 * K.WINDOW);
       // 上一幀被畫面邊緣切到時，框突然變大是因為整個人走進畫面，不是框錯
       const before = rows[rows.length - 1], bad = !!tr.badSample && !!before && this.usableNear({ ...before, predicted: false }, W);
       rows.push({ t: now, x1, y1, x2, y2, ox: off[0], oy: off[1], predicted: !!tr.isPredicted || bad });
       this.hist.set(id, rows);
-      const s = this.sample(rows, W, Hf, f, H, cam, horizonY, off);
+      const cur = rows[rows.length - 1];
+      if (this.usable(cur, W, Hf)) {
+        const tops = (this.tops.get(id) ?? []).filter(v => v.t > now - K.OWN_SEC);
+        tops.push({ t: now, h: cur.y2 - cur.y1, y: cur.y1 - cur.oy });
+        this.tops.set(id, tops);
+      }
+      const near2 = rows.filter(q => this.usableNear(q, W) && q.t > now - K.STEADY_SEC);
+      const [hz, gap] = this.horizon(id, near2, Hf, H, cam, horizonY, off[1]);
+      const s = this.sample(rows, W, Hf, f, H, hz, gap, off);
       let road = null;
       if (this.spec.path && tr.rawLabel === "person" && this.usableNear(rows[rows.length - 1], W)
           && this.addGround(id, rows[rows.length - 1], W, Hf, f, H, cam, horizonY)) road = this.predictPath(id, now, W, f, off[0]);
@@ -388,7 +418,7 @@ export class HybridJudge {
     for (const id of [...this.hist.keys()]) {          // 太久沒看到的軌跡丟掉
       const rows = this.hist.get(id);
       if (!seen.has(id) && now - rows[rows.length - 1].t > 2 * K.WINDOW) {
-        for (const m of [this.hist, this.firstSample, this.streak, this.clearSince, this.ground, this.steadyAt, this.confirmedAt]) m.delete(id);
+        for (const m of [this.hist, this.firstSample, this.streak, this.clearSince, this.ground, this.tops, this.steadyAt, this.confirmedAt]) m.delete(id);
       }
     }
     return out;
