@@ -135,5 +135,22 @@ for (const fx of fixtures) {
   if (!ok) bad++;
   console.log(`${ok ? "✓" : "✗"} 貼邊經過：路邊停車 ${got[0] ? "響" : "不響"}、在路中間 ${got[1] ? "響" : "不響"}、往內切進來 ${got[2] ? "響" : "不響"}`);
 }
+// 補框（v3.4）：先看過完整的人，之後頭頂、側邊、頭腳都被切到，補回來的框高、中心要接近真的；車和整個在畫面外的不補
+{
+  const judge = new HybridJudge(spec), H0 = 1.62, cam = 1.2, F = 545, pitch = -60;       // 地平線在中線上方 60 px（手機朝下）
+  const full = Z => { const hz = 320 + pitch, h = F * H0 / Z; return { h, y1: hz - F * (H0 - cam) / Z, y2: hz + F * cam / Z }; };
+  const see = (t, Z, cx, label = "person", dy = 0) => { const b = full(Z), w = b.h * 0.31;
+    const p = { t, x1: Math.max(0, cx - w / 2), y1: Math.max(0, b.y1 + dy), x2: Math.min(359, cx + w / 2), y2: Math.min(639, b.y2 + dy), ox: 0, oy: dy, predicted: false };
+    return { b, p, fix: judge.repair(1, p, label, 360, 640, 1.7, 1.35, 320) }; };
+  for (let i = 0; i < 20; i++) { const { b } = see(i / 10, 6 - 0.17 * i, 180); judge.tops.set(1, [...(judge.tops.get(1) ?? []), { t: i / 10, h: b.h, y: b.y1, w: b.h * 0.31 }]); }
+  const err = [["頭切腳在", see(2.1, 2.2, 180, "person", -200)], ["頭腳都切", see(2.2, 1.2, 180, "person", -100)], ["右邊切", see(2.3, 3, 340)]]
+    .map(([n, { b, p, fix }]) => [n, fix ? Math.max(Math.abs((fix.y2 - fix.y1) / b.h - 1), n === "右邊切" ? Math.abs((fix.x1 + fix.x2) / 2 - 340) / b.h : 0) : 1, fix?.cut.join("")]);
+  const none = see(2.4, 3, 340, "car").fix === null && judge.repair(1, { t: 3, x1: -80, y1: 100, x2: -5, y2: 400, oy: 0 }, "person", 360, 640, 1.7, 1.35, 320) === null;
+  // 錯身的人走到畫面邊：TTC 很短、落點 1.0 m，AI 只有七成把握不能推翻；落點在路徑內照樣響
+  const side = judge.frameDecision(0.7, [1 / 1.1, 1.0, 1.0, 0.3, 0.9, 0.8], 0.5, false, null, true)[0], inPath = judge.frameDecision(0, [1 / 1.1, 0.3, 0.3, 0.1, 0.3, 0.8], 0.5, false, null, true)[0];
+  const ok = err.every(([, e, c]) => e < 0.05) && err.map(e => e[2]).join() === "10,10,01" && none && !side && inPath;
+  if (!ok) bad++;
+  console.log(`${ok ? "✓" : "✗"} 補框：${err.map(([n, e]) => `${n} 差 ${(e * 100).toFixed(1)}%`).join("、")}；車不補 ${none ? "對" : "錯"}；錯身到畫面邊 ${side ? "響" : "不響"}、在路徑內 ${inPath ? "響" : "不響"}`);
+}
 console.log(bad ? `\n失敗：${bad} 處不一致（共 ${frames} 幀）` : `\n全部一致：${frames} 幀＋晃動補償測試${edge ? `（其中 ${edge} 幀數值剛好在決策樹分界上，判斷結果相同）` : ""}`);
 process.exit(bad ? 1 : 0);
