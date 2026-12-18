@@ -1,8 +1,9 @@
-// Heard It Come：數學＋AI 混合碰撞判斷（決策規則 v3.2）。
+// Heard It Come：數學＋AI 混合碰撞判斷（決策規則 v3.3）。
 // 每一幀、每一個人：數學（1/h 回歸 TTC、x/h 落點、CPA、軌跡直線程度 r；腳被切掉時改用頭頂）與
 // AI（最近 1 秒的框換成和鏡頭無關的比例＋預計路線 → 梯度提升 → 校準後碰撞機率 p）同時計算，依決策表合併，再經確認才算會撞上。
 // 與離線驗證的 Python 程式（AI碰撞模型_市賽/程式/hybrid_system.py、train_final.py）逐行對應；
 // tests/hybrid-parity.mjs 用同一批影片的原始框比對兩邊每一幀的結果。
+// v3.3「貼邊經過」（sidePass）只在手機端：框貼左右邊時 AI 沒有樣本、原本就退回純數學，Python 端沒有這段，不影響逐幀對答案。
 // 模型與決策門檻來自 models/hybrid-model.json（由 程式/export_model.py 產生）。
 
 // ---------- 小工具（與 numpy 相同的定義） ----------
@@ -103,6 +104,29 @@ export class HybridJudge {
     this.tops = new Map();        // 軌跡編號 → 全身可見的 [{t, h 框高, y 頭頂}]（v3.2 反推地平線；y 扣掉鏡頭位移）
     this.steadyAt = new Map();    // 軌跡編號 → 最近一次判定「距離沒變」的時間（v2.7）；中間幾幀不能用時沿用
     this.confirmedAt = new Map(); // 軌跡編號 → 最近一次確認會撞上的時間（解除要連續 RELEASE_SEC 不危險）
+    this.sides = new Map();       // 軌跡編號 → 只貼左或右邊時的 [{t, d 內側邊緣（扣鏡頭位移）, h 框高}]（v3.3 貼邊經過）
+  }
+
+  static SIDE_PASS = true;        // v3.3：貼邊經過的判斷（false＝v3.2，比較用）
+  static SIDE_PASS_M = 0.6;       // 內側邊緣離行走中線超過這麼遠（公尺）、碰撞前也走不進來，就是從旁經過
+
+  // v3.3 貼邊經過：框只被左或右邊切到、上下都完整時，AI 沒有樣本，原本退回純數學；邊走邊經過路邊停的車，
+  // 東西從畫面側邊出去、框越變越大，數學會以為朝我靠近（12/17 雨天實測）。
+  // 看得到的內側邊緣離中線多遠÷框高，對不動的東西不隨距離改變（x/h＝X/H），乘上類別身高就是公尺。
+  // 內側邊緣在路徑外、而且照最近 1 秒往內移的速度到碰撞時也進不來（往外移不算，保守）→ 從旁經過。
+  sidePass(id, cur, W, Hf, H, offX, now, ttc) {
+    const K = this.K, E = K.EDGE, L = cur.x1 <= E, R = cur.x2 >= W - E, prev = this.sides.get(id);
+    // 追蹤器只是在猜框（沒偵測到）時沿用最近的判斷最多 0.5 秒，不然猜的那幾幀又退回數學
+    if (cur.predicted) return !!prev?.beside && now - prev[prev.length - 1].t <= 0.5;
+    if (L === R || cur.y1 <= E || cur.y2 >= Hf - E) { this.sides.delete(id); return false; }
+    const side = R ? 1 : -1, pts = (this.sides.get(id) ?? []).filter(v => v.t > now - K.WINDOW && Math.sign(v.side) === side);
+    pts.push({ t: now, side, d: (R ? cur.x1 : cur.x2) - cur.ox, h: cur.y2 - cur.y1 });
+    this.sides.set(id, pts);
+    const u = pts.map(v => side * (v.d + offX - W / 2) / v.h), last = u[u.length - 1];
+    const fit = pts.length >= 3 && now - pts[0].t >= 0.3 ? theilSen(pts.map(v => v.t), u) : null;
+    const inward = fit ? Math.min(fit[1], 0) : 0;
+    pts.beside = (last + inward * Math.min(ttc, K.TTC_MAX)) * H > HybridJudge.SIDE_PASS_M;
+    return pts.beside;
   }
 
   static RELEASE_SEC = 0.5;       // 決策規則 v2 第 7 節：連續 0.5 秒不危險才解除，警報才不會一閃一閃
@@ -373,7 +397,7 @@ export class HybridJudge {
       const [x1, y1, x2, y2] = tr.box;
       // 偵測器發現追蹤換了人（框連續突然變大變小）：舊軌跡作廢，當成剛出現的人。
       // 不這樣做，兩人交錯時框黏在一起或編號跳到別人身上，會被算成「以每秒十幾公尺衝過來」
-      if (tr.trackRestarted) for (const m of [this.hist, this.firstSample, this.streak, this.clearSince, this.ground, this.tops, this.steadyAt]) m.delete(id);
+      if (tr.trackRestarted) for (const m of [this.hist, this.firstSample, this.streak, this.clearSince, this.ground, this.tops, this.steadyAt, this.sides]) m.delete(id);
       const rows = (this.hist.get(id) ?? []).filter(q => q.t > now - 2 * K.WINDOW);
       // 上一幀被畫面邊緣切到時，框突然變大是因為整個人走進畫面，不是框錯
       const before = rows[rows.length - 1], bad = !!tr.badSample && !!before && this.usableNear({ ...before, predicted: false }, W);
@@ -395,7 +419,8 @@ export class HybridJudge {
       let wasConfirmed = this.confirmedAt.has(id) && now - this.confirmedAt.get(id) <= HybridJudge.RELEASE_SEC;
       if (s?.recent?.[2] != null) { if (this.isSteady(s.recent)) this.steadyAt.set(id, now); else this.steadyAt.delete(id); }
       const steady = now - (this.steadyAt.get(id) ?? -Infinity) <= K.STEADY_SEC;
-      if (!s) { out.set(id, { steady, p: null, hit: false, gate: null, urgent: false, young: false, confirmed: wasConfirmed, ttc: null }); continue; }
+      const beside = this.sidePass(id, cur, W, Hf, H, off[0], now, Number.isFinite(tr.ttcSec) ? tr.ttcSec : K.TTC_MAX);
+      if (!s) { out.set(id, { steady, beside, p: null, hit: false, gate: null, urgent: false, young: false, confirmed: wasConfirmed, ttc: null }); continue; }
       if (!this.firstSample.has(id)) this.firstSample.set(id, now);
       const young = now - this.firstSample.get(id) < K.YOUNG_SEC;
       const p = this.predict(s.raw);
@@ -418,7 +443,7 @@ export class HybridJudge {
     for (const id of [...this.hist.keys()]) {          // 太久沒看到的軌跡丟掉
       const rows = this.hist.get(id);
       if (!seen.has(id) && now - rows[rows.length - 1].t > 2 * K.WINDOW) {
-        for (const m of [this.hist, this.firstSample, this.streak, this.clearSince, this.ground, this.tops, this.steadyAt, this.confirmedAt]) m.delete(id);
+        for (const m of [this.hist, this.firstSample, this.streak, this.clearSince, this.ground, this.tops, this.steadyAt, this.confirmedAt, this.sides]) m.delete(id);
       }
     }
     return out;
@@ -434,7 +459,10 @@ export class HybridJudge {
       r.hybrid = { p: j.p, hit: j.hit, gate: j.gate, confirmed: j.confirmed, steady: j.steady, roadPx: j.roadPx };
       // 這一幀框被左右或上緣切到，混合系統沒有樣本：沿用原本純數學的判斷（它會處理貼邊的框），不能蓋成「不會撞」。
       // 否則斜向走來、一直貼著畫面邊緣的人會漏報。跟隨中（距離沒變）的人除外
-      if (j.p == null && !j.confirmed && !j.steady) continue;
+      if (j.p == null && !j.confirmed && !j.steady) {
+        if (j.beside && HybridJudge.SIDE_PASS) { r.inCollisionZone = false; r.hybrid.gate = "貼邊經過"; }
+        continue;
+      }
       r.inCollisionZone = j.confirmed;
       if (!j.confirmed) continue;
       // 分級：數學算得出 TTC 就照 TTC（> 3 秒的提早警示最多到「注意」，決策規則 6.1）；算不出來才用 AI 機率（6.2）

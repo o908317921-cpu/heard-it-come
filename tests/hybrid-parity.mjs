@@ -117,5 +117,23 @@ for (const fx of fixtures) {
   if (!ok) bad++;
   console.log(`${ok ? "✓" : "✗"} 警示分級：5 種情況`);
 }
+// 貼邊經過（v3.3）：框只貼右邊、上下完整、AI 沒有樣本時——
+// 路邊停的車（內側邊緣離中線 ≥ 0.6 m、不動）不響；內側邊緣在路中間、或很快往內移的仍照數學響
+{
+  const run = (frames, ttc = 1.5) => {
+    const judge = new HybridJudge(spec); let r;
+    frames.forEach(([x1, h], i) => {
+      r = { trackId: 1, rawLabel: "car", box: [x1, 320 - h / 2, 360, 320 + h / 2], ttcSec: ttc, inCollisionZone: true };
+      judge.apply([r], i * 0.1, 360, 640, 1.35);
+    });
+    return r.inCollisionZone;
+  };
+  const parked = Array.from({ length: 8 }, (_, i) => [180 + 0.5 * (100 + 20 * i), 100 + 20 * i]);   // 內側 0.5 個框高＝0.75 m，不動
+  const centre = Array.from({ length: 8 }, (_, i) => [180 + 0.1 * (100 + 20 * i), 100 + 20 * i]);   // 內側 0.15 m：在路上
+  const cutIn = Array.from({ length: 8 }, (_, i) => [180 + (0.9 - 0.15 * i) * 200, 200]);            // 每秒往內 1.5 框高：切進來
+  const got = [run(parked), run(centre), run(cutIn)], ok = got[0] === false && got[1] === true && got[2] === true;
+  if (!ok) bad++;
+  console.log(`${ok ? "✓" : "✗"} 貼邊經過：路邊停車 ${got[0] ? "響" : "不響"}、在路中間 ${got[1] ? "響" : "不響"}、往內切進來 ${got[2] ? "響" : "不響"}`);
+}
 console.log(bad ? `\n失敗：${bad} 處不一致（共 ${frames} 幀）` : `\n全部一致：${frames} 幀＋晃動補償測試${edge ? `（其中 ${edge} 幀數值剛好在決策樹分界上，判斷結果相同）` : ""}`);
 process.exit(bad ? 1 : 0);
