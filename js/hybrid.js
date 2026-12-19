@@ -1,4 +1,4 @@
-// Heard It Come：數學＋AI 混合碰撞判斷（決策規則 v3.4）。
+// Heard It Come：數學＋AI 混合碰撞判斷（決策規則 v3.5）。
 // 每一幀、每一個人：數學（1/h 回歸 TTC、x/h 落點、CPA、軌跡直線程度 r；腳被切掉時改用頭頂）與
 // AI（最近 1 秒的框換成和鏡頭無關的比例＋預計路線 → 梯度提升 → 校準後碰撞機率 p）同時計算，依決策表合併，再經確認才算會撞上。
 // 與離線驗證的 Python 程式（AI碰撞模型_市賽/程式/hybrid_system.py、train_final.py）逐行對應；
@@ -104,6 +104,7 @@ export class HybridJudge {
     this.tops = new Map();        // 軌跡編號 → 全身可見的 [{t, h 框高, y 頭頂}]（v3.2 反推地平線；y 扣掉鏡頭位移）
     this.steadyAt = new Map();    // 軌跡編號 → 最近一次判定「距離沒變」的時間（v2.7）；中間幾幀不能用時沿用
     this.confirmedAt = new Map(); // 軌跡編號 → 最近一次確認會撞上的時間（解除要連續 RELEASE_SEC 不危險）
+    this.sideAt = new Map();      // 軌跡編號 → 最近一次被左右緣切到（而且有樣本）的時間（v3.5 走進畫面）
     this.sides = new Map();       // 軌跡編號 → 只貼左或右邊時的 [{t, d 內側邊緣（扣鏡頭位移）, h 框高}]（v3.3 貼邊經過）
   }
 
@@ -257,7 +258,8 @@ export class HybridJudge {
     const steady = far ? -far[0][1] : null;
     if (!near) return far ? [null, 0, steady] : null;       // 很近時框常被切到，0.5 秒湊不到 3 幀
     const [[z0, dz], [x0, dx]] = near, land = dz < 0 ? x0 + dx * z0 / -dz : 0;
-    return [-dz, land * dx > 0 ? Math.abs(land) : 0, steady];
+    // v3.5：要已經從中線往外走才算「往外移」。從旁邊走進來的人，照方向延伸會落在另一邊，但他下一刻就在面前，不是轉開
+    return [-dz, land * dx > 0 && x0 * dx > 0 ? Math.abs(land) : 0, steady];
   }
   // v2.7 距離沒變（跟在別人後面走）：2 秒平均幾乎沒靠近（hybrid_system.is_steady）
   isSteady(recent) {
@@ -349,11 +351,12 @@ export class HybridJudge {
   frameDecision(p, mf, r, young, recent = null, side = false) {
     const K = this.K;
     // v2.4：剛出現時只有很近的（突然切入）交給 AI；遠處剛出現的先等數學累積
-    if (young) return mf[5] >= K.YOUNG_NEAR_RATIO ? [p >= K.P_MID, "剛出現且很近：AI"] : [false, "剛出現：等數學"];
+    if (young) return mf[5] >= K.YOUNG_NEAR_RATIO ? [p >= (young === 2 ? K.P_ENTER : K.P_MID), "剛出現且很近：AI"] : [false, "剛出現：等數學"];
     const ttc = mf[0] > 0 ? 1 / mf[0] : null, L = mf[1];
     const shape = r == null ? "直" : r <= K.R_STRAIGHT ? "直" : r > K.R_CURVED ? "彎" : "略彎";
     // v3.4：人已經被左右緣切到時，錯身的人 TTC 一定很短，而補框後的落點很準，AI 要極有把握才能推翻它
-    const low = side ? K.P_HIGH : K.P_LOW;
+    // v3.5：落點在 E 區（> 1.5 m，正在遠離路徑）也一樣
+    const low = side || L > K.ZONE_D ? K.P_HIGH : K.P_LOW;
     if (ttc != null && ttc <= K.SAFETY_TTC && (L <= this.hitRadius(ttc) || p >= low)) return [true, "安全網"];
     // v2.6：安全網之後，最近 0.5 秒的走向可否決落後的 1 秒時間窗
     if (recent) {
@@ -373,7 +376,7 @@ export class HybridJudge {
 
   isUrgent(p, mf, young) {
     const K = this.K;
-    return (mf[0] > 0 && 1 / mf[0] <= K.URGENT_TTC) || (young && mf[5] >= K.YOUNG_NEAR_RATIO && p >= K.P_HIGH);
+    return (mf[0] > 0 && 1 / mf[0] <= K.URGENT_TTC) || (!!young && mf[5] >= K.YOUNG_NEAR_RATIO && p >= K.P_HIGH);
   }
 
   // 一條軌跡在這一幀的樣本（train_final.track_samples，答案欄除外）；這一幀不能用時回傳 null。
@@ -388,9 +391,9 @@ export class HybridJudge {
         return { ...q, x1: b.x1 + dx, x2: b.x2 + dx, y1: b.y1 + dy, y2: b.y2 + dy }; });
     const p = allMeas[allMeas.length - 1];
     const meas = allMeas.filter(q => q.t > p.t - K.WINDOW), full = allFull.slice(-meas.length);
-    if (meas.length < K.MIN_PTS) return null;
+    const few = meas.length < K.MIN_PTS;                   // 點太少，數學算不了
     let feat, r, hRatio;
-    const blur = meas.some(q => q.fix.soft);               // 只靠寬度補的：手擺動就會變寬，數學不可靠，交給 AI
+    const blur = few || meas.some(q => q.fix.soft);               // 只靠寬度補的：手擺動就會變寬，數學不可靠，交給 AI
     if (blur) {
       feat = r = null;
       hRatio = (full[full.length - 1] ? p.y2 - p.y1 : (hz - p.y1) * H / Math.max(gap, 0.1)) / Hf;
@@ -404,6 +407,7 @@ export class HybridJudge {
       r = null;
       hRatio = gap >= 0.1 ? (hz - p.y1) * H / gap / Hf : 1.0;
     }
+    if (few && hRatio < K.YOUNG_NEAR_RATIO) return null;   // v3.5：很近的人第一幀就交給 AI，不等湊滿 3 幀；遠的照舊等
     const mf = feat
       ? [Math.min(Math.max(1 / feat.ttc, 0), 2), Math.min(Math.abs(feat.landing), 3), Math.min(feat.cpa, 3),
          Math.min(feat.miss, 1), Math.min(Math.abs(feat.lateral), 3), hRatio]
@@ -431,10 +435,13 @@ export class HybridJudge {
       const [x1, y1, x2, y2] = tr.box;
       // 偵測器發現追蹤換了人（框連續突然變大變小）：舊軌跡作廢，當成剛出現的人。
       // 不這樣做，兩人交錯時框黏在一起或編號跳到別人身上，會被算成「以每秒十幾公尺衝過來」
-      if (tr.trackRestarted) for (const m of [this.hist, this.firstSample, this.streak, this.clearSince, this.ground, this.tops, this.steadyAt, this.sides]) m.delete(id);
+      // v3.5：streak（剛才已判定危險的時間）不清：人從旁邊走進畫面，框也會突然變大；不管是不是同一個人，面前就是有人
+      // v3.5：0.6 秒內還被左右緣切到＝這個人正在走進畫面，框突然變大是正常的，不能當成換了人而清掉歷史（IMG_4646：清掉就來不及警示）
+      const entering = (this.hist.get(id) ?? []).some(q => q.t > now - K.YOUNG_SEC && (q.x1 <= K.EDGE || q.x2 >= W - K.EDGE));
+      if (tr.trackRestarted && !entering) for (const m of [this.hist, this.firstSample, this.clearSince, this.ground, this.tops, this.steadyAt, this.sides]) m.delete(id);
       const rows = (this.hist.get(id) ?? []).filter(q => q.t > now - 2 * K.WINDOW);
       // 上一幀被畫面邊緣切到時，框突然變大是因為整個人走進畫面，不是框錯
-      const before = rows[rows.length - 1], bad = !!tr.badSample && !!before && this.usableNear({ ...before, predicted: false }, W);
+      const before = rows[rows.length - 1], bad = !!tr.badSample && !entering && !!before && this.usableNear({ ...before, predicted: false }, W);
       rows.push({ t: now, x1, y1, x2, y2, ox: off[0], oy: off[1], predicted: !!tr.isPredicted || bad });
       this.hist.set(id, rows);
       const cur = rows[rows.length - 1];
@@ -460,7 +467,9 @@ export class HybridJudge {
       const fs = this.firstSample.get(id) ?? { t: now, whole: false };
       if (!fs.whole && !cur.fix.cut[0] && !cur.fix.cut[1]) { fs.t = now; fs.whole = true; }
       this.firstSample.set(id, fs);
-      const young = now - fs.t < K.YOUNG_SEC;
+      // v3.5：young＝2 表示正從畫面左右邊走進來，用較低的門檻（hybrid_system.P_ENTER）
+      if (cur.fix.cut[1]) this.sideAt.set(id, now);
+      const young = now - fs.t < K.YOUNG_SEC ? (now - (this.sideAt.get(id) ?? -9) < K.YOUNG_SEC ? 2 : 1) : 0;
       const p = this.predict(s.raw);
       const [hit, gate] = this.frameDecision(p, s.mf, s.r, young, s.recent, !!cur.fix.cut[1]);
       if (!CLEAR_GATES.has(gate)) this.clearSince.delete(id);
@@ -476,12 +485,12 @@ export class HybridJudge {
       const need = urgent ? K.CONFIRM_URGENT : K.CONFIRM_SEC;
       const confirmedNow = hit && st.length >= K.CONFIRM_HITS && st[st.length - 1] - st[0] >= need - 1e-9;
       if (confirmedNow) this.confirmedAt.set(id, now);
-      out.set(id, { road, roadPx: road && this.pathOnScreen(id, road, W, f, cam, horizonY, off[1]), steady, p, hit, gate, urgent, young, confirmed: confirmedNow || wasConfirmed, confirmedNow, ttc: s.ttc, raw: s.raw, mf: s.mf, r: s.r, recent: s.recent });
+      out.set(id, { road, roadPx: road && this.pathOnScreen(id, road, W, f, cam, horizonY, off[1]), steady, p, hit, gate, urgent, young: !!young, confirmed: confirmedNow || wasConfirmed, confirmedNow, ttc: s.ttc, raw: s.raw, mf: s.mf, r: s.r, recent: s.recent });
     }
     for (const id of [...this.hist.keys()]) {          // 太久沒看到的軌跡丟掉
       const rows = this.hist.get(id);
       if (!seen.has(id) && now - rows[rows.length - 1].t > 2 * K.WINDOW) {
-        for (const m of [this.hist, this.firstSample, this.streak, this.clearSince, this.ground, this.tops, this.steadyAt, this.confirmedAt, this.sides]) m.delete(id);
+        for (const m of [this.hist, this.firstSample, this.streak, this.clearSince, this.ground, this.tops, this.steadyAt, this.confirmedAt, this.sides, this.sideAt]) m.delete(id);
       }
     }
     return out;

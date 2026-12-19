@@ -152,5 +152,17 @@ for (const fx of fixtures) {
   if (!ok) bad++;
   console.log(`${ok ? "✓" : "✗"} 補框：${err.map(([n, e]) => `${n} 差 ${(e * 100).toFixed(1)}%`).join("、")}；車不補 ${none ? "對" : "錯"}；錯身到畫面邊 ${side ? "響" : "不響"}、在路徑內 ${inPath ? "響" : "不響"}`);
 }
+// 走進畫面（v3.5）：人從左邊走進來時框突然變大，偵測器會說「換了人」（trackRestarted）——歷史要留著；
+// 一直在畫面中間的人突然變大（兩人交錯）才清掉。很近的人第一幀就有 AI 機率，遠的照舊等 3 幀
+{
+  const see = (judge, t, box, extra = {}) => judge.update([{ trackId: 1, rawLabel: "person", box, ...extra }], t, 360, 640, 1.35).get(1);
+  const run = first => { const judge = new HybridJudge(spec); first.forEach((b, i) => see(judge, i * 0.1, b)); see(judge, 0.3, [28, 66, 146, 640], { trackRestarted: true, badSample: false }); return judge.hist.get(1).length; };
+  const entering = run([[0, 208, 73, 607], [0, 182, 74, 613], [2, 118, 87, 611]]), swapped = run([[150, 208, 223, 607], [150, 182, 224, 613], [150, 180, 225, 611]]);
+  const near = see(new HybridJudge(spec), 0, [100, 100, 220, 560]).p, far = see(new HybridJudge(spec), 0, [160, 250, 190, 350]).p;
+  const away = new HybridJudge(spec).frameDecision(0.3, [1 / 1.4, 2.2, 2.0, 0.5, 0.5, 0.5], 0.5, false)[0];
+  const ok = entering === 4 && swapped === 1 && near != null && far == null && !away;
+  if (!ok) bad++;
+  console.log(`${ok ? "✓" : "✗"} 走進畫面：從旁邊進來留著 ${entering} 幀歷史、交錯換人只剩 ${swapped} 幀；第一幀很近 ${near != null ? "判斷" : "不判斷"}、很遠 ${far == null ? "先等" : "判斷"}；正在遠離 ${away ? "響" : "不響"}`);
+}
 console.log(bad ? `\n失敗：${bad} 處不一致（共 ${frames} 幀）` : `\n全部一致：${frames} 幀＋晃動補償測試${edge ? `（其中 ${edge} 幀數值剛好在決策樹分界上，判斷結果相同）` : ""}`);
 process.exit(bad ? 1 : 0);
