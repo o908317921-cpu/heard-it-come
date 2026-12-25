@@ -3,7 +3,7 @@ import { C, classLabel } from "./config.js";
 import {
   classifyApproach, classifyGrowth, classifyProximity, collisionProbability, combinedRiskPct, computeIou,
   depthDistanceM, distanceEstimates, dropStaleSpeed, effectiveOccupancy, expectedGrowth, estimatePersonDistanceCm, findDepthHazards, median,
-  groundApproach, groundPoint, groundPointByHeight, groundPlaneDistanceM, groundReferenceDistanceM, lateralRate, lateralToSpeedPct, hitRadiusM, linearSlope, loomingDhDt, loomingRate, predictCollision,
+  groundApproach, groundPoint, groundPointByHeight, groundPlaneDistanceM, focalPx, groundReferenceDistanceM, lateralRate, lateralToSpeedPct, hitRadiusM, linearSlope, loomingDhDt, loomingRate, predictCollision,
   exitingFrame, focalScale, regressionWindow, relativeVelocity, rideOn, rideOnZoom, scaleInvariantLanding, speedStale, speedTrusted, trajectoryOnCourse, truncationSides,
 } from "./analysis.js";
 import { maskElongation } from "./yolo.js";
@@ -11,7 +11,7 @@ import { ByteTracker } from "./tracker.js";
 import { CameraMotionEstimator } from "./motion.js";
 import { HybridJudge } from "./hybrid.js";
 import { riskFromLevel } from "./alerts.js";
-import { SceneCues, findGroundSteps } from "./scene.js";
+import { SceneCues, findCones, findGroundSteps } from "./scene.js";
 
 // ============================================================
 // 影像小工具
@@ -131,6 +131,7 @@ export class HazardDetector {
     this.cameraMotion = { vx: 0, vy: 0, offsetX: 0, offsetY: 0, source: "none", pathCenterX: null };
     this.staticHazards = [];
     this.staticState = new Map();
+    this.cone = { hits: 0, lastSeen: -Infinity };
     this.groundBlockedAt = -Infinity;
     this.groundBlocked = false;
     this.lastDepthTs = null;
@@ -344,6 +345,22 @@ export class HazardDetector {
       this.staticState.clear();   // 深度結果過期（例如模型停用）時不要一直警示舊障礙
     }
     this.staticHazards = [...this.staticState.values()].filter(s => s.confirmed).map(s => s.hazard);
+    if (this.cone.hits >= C.STATIC_CONFIRM_COUNT && !this.staticHazards.some(hz => hz.kind === "obstacle")) this.staticHazards.push(this.cone.hazard);
+  }
+
+  // 擋在路上的交通錐（最近的一個）：連續幾次都看到才提醒，消失超過 STATIC_RELEASE_SEC 才解除
+  updateCone(rgba, detections, now, pathCenterX, w, h) {
+    if (now - this.cone.lastSeen > C.STATIC_RELEASE_SEC) this.cone = { hits: 0, lastSeen: -Infinity };
+    if (!C.CONE_ENABLED) return;
+    const f = focalPx(w, h);
+    const near = findCones(rgba, w, h).map(box => ({ box, distanceM: C.CONE_BODY_M * f / (box[3] - box[1]) })).filter(({ box, distanceM }) => {
+      const cx = (box[0] + box[2]) / 2, cy = (box[1] + box[3]) / 2;
+      const inner = Math.max(0, box[0] - pathCenterX, pathCenterX - box[2]);
+      return distanceM <= C.CONE_ALERT_DISTANCE_M && inner * distanceM / f <= C.CONE_PATH_HALF_M
+        && !detections.some(d => cx > d.box[0] && cx < d.box[2] && cy > d.box[1] && cy < d.box[3]);     // 橘色衣服、車尾燈
+    }).sort((a, b) => a.distanceM - b.distanceM)[0];
+    if (near) this.cone = { hits: this.cone.hits + 1, lastSeen: now, hazard: { kind: "obstacle", label: C.STATIC_TEXT.obstacle, ...near, horizontalPosition: horizontalPosition(near.box, w), source: "color" } };
+    else if (this.cone.hits < C.STATIC_CONFIRM_COUNT) this.cone.hits = 0;
   }
 
   // 處理一幀。frame：{canvas, imageData, width, height}；now：秒；
@@ -766,6 +783,7 @@ export class HazardDetector {
       for (const [id, state] of this.recentStates) if (updated.has(id) || now - state.lastSeen > C.TRACK_LOST_HOLD_SEC) this.recentStates.delete(id);
     }
     this.trackedObjects = updated;
+    this.updateCone(frame.imageData.data, current, now, pathCenterX, w, h);
     this.updateStatic(current, now, pathCenterX, disp, depthFresh, w, h);
     // 鏡頭被擋住時不判讀燈號與斑馬線
     this.sceneSpeech = unseeing ? [] : this.scene.update({

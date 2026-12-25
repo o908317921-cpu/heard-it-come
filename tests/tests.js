@@ -11,7 +11,7 @@ import { HazardDetector } from "../js/detector.js";
 import { CameraMotionEstimator, cameraPitchDeg, cameraRollDeg, StepSensor } from "../js/motion.js";
 import { keepLargestComponent, maskElongation } from "../js/yolo.js";
 import { downloadWithRetry, INTEGRITY, SIZES, sha256Hex } from "../js/ort.js";
-import { findGroundSteps, trafficLightColor, crosswalkStripes, SceneCues, pickLight, pedestrianSignals } from "../js/scene.js";
+import { findCones, findGroundSteps, trafficLightColor, crosswalkStripes, SceneCues, pickLight, pedestrianSignals } from "../js/scene.js";
 import { FieldLog } from "../js/fieldlog.js";
 import { AudioOutput } from "../js/audio.js";
 
@@ -2431,6 +2431,20 @@ test("落點算上車身寬度：廂型車的中心在旁邊 0.75 m，車身已�
   });
   const hit = (label, ...a) => A.scaleInvariantLanding(win(...a), 0, label, 2.2).hit;
   eq([hit("car", -0.75, 1.7, 1.5, false), hit("car", -0.75, 1.7, 1.5, true), hit("person", -0.75, 0.5, 1.7, false), hit("car", -1.0, 1.7, 1.5, false)], [true, true, false, false], "最後一個是路邊停車：車身沒有蓋住正前方");
+});
+
+test("交通錐：上窄下寬的橘色三角形才算；中間有白色反光帶也算；方塊、倒三角、衣服不算", () => {
+  const W = 360, H = 640, orange = [230, 80, 30], shape = (halfAt, { white = () => false, cx = 180, y1 = 380, y2 = 500 } = {}) => {
+    const px = new Uint8ClampedArray(W * H * 4).fill(150);
+    for (let y = y1; y < y2; y++) for (let x = 0; x < W; x++) if (Math.abs(x - cx) < halfAt((y - y1) / (y2 - y1))) px.set(white((y - y1) / (y2 - y1)) ? [240, 240, 240] : orange, (y * W + x) * 4);
+    return px;
+  };
+  const cone = k => 8 + 20 * k, n = px => findCones(px, W, H).length;
+  eq([n(shape(cone)), n(shape(cone, { white: k => k > 0.35 && k < 0.5 })), n(shape(() => 25)), n(shape(k => 28 - 20 * k)), n(shape(k => 30 + 40 * k)), n(new Uint8ClampedArray(W * H * 4).fill(150))], [1, 1, 0, 0, 0, 0]);
+  // 接進障礙物提醒：看到兩次才提醒；在旁邊 1 公尺外、和人的框重疊都不提醒；消失 1 秒後解除
+  const said = (px, dets, ts = [0, 0.2]) => { const d = new HazardDetector({}, null); for (const t of ts) { d.updateCone(t > 1 ? shape(() => 0) : px, dets, t, W / 2, W, H); d.updateStatic([], t, W / 2, null, false, W, H); } return d.staticHazards.length; };
+  const px = shape(cone);
+  eq([said(px, [], [0]), said(px, []), said(shape(cone, { cx: 330, y1: 400, y2: 480 }), []), said(px, [{ box: [140, 200, 220, 520] }]), said(px, [], [0, 0.2, 1.3])], [0, 1, 0, 0, 0]);
 });
 
 // part＝[第幾份, 共幾份]：慢的電腦可以分開同時跑

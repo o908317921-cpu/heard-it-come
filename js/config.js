@@ -158,6 +158,11 @@ export const C = {
   STATIC_MIN_AREA_RATIO: 0.04,
   STATIC_CONFIRM_COUNT: 2,
   STATIC_RELEASE_SEC: 1.0,
+  // 交通錐：YOLO 沒有這個類別，改用顏色（橘紅）加形狀（上窄下寬）找，見 scene.js 的 findCones
+  CONE_ENABLED: true,
+  CONE_BODY_M: 0.55,              // 橘色部分的高度（台灣常見 70 公分錐，頂端白色不算）；小的錐會估得比實際遠
+  CONE_ALERT_DISTANCE_M: 2.5,
+  CONE_PATH_HALF_M: 0.5,          // 錐的內側邊緣離行走中線多近才算擋路
   STATIC_TEXT: { overhead: "頭部高度障礙", obstacle: "前方障礙物", level: "地面高低差" },
   STATIC_ALERT_TEXT: {
     overhead: "{dir}，頭上有障礙",

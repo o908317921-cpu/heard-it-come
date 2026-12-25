@@ -98,6 +98,50 @@ function hsv(r, g, b) {
   return [(hue + 360) % 360, max ? d / max : 0, max / 255];
 }
 
+// 交通錐：橘紅色、上窄下寬、左右對稱的色塊。rgba：畫面像素；回傳 [[x1, y1, x2, y2], …]（畫面座標）
+export function findCones(rgba, w, h) {
+  const step = Math.max(1, Math.round(Math.max(w, h) / 320)), gw = Math.floor(w / step), gh = Math.floor(h / step);
+  const on = new Uint8Array(gw * gh), blobs = [];
+  for (let y = Math.floor(gh * 0.3); y < gh; y++) for (let x = 0; x < gw; x++) {
+    const i = (y * step * w + x * step) * 4, r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+    // 色相約 357～24 度（路邊紅線偏粉紅，不算）、飽和度 0.6 以上、不太暗；紅色一定最大，先用減法篩掉大部分像素
+    if (r >= 89 && r > g && r > b && r - Math.min(g, b) >= 0.6 * r && g - b <= 0.4 * (r - Math.min(g, b)) && b <= g + 0.05 * (r - Math.min(g, b))) on[y * gw + x] = 1;
+  }
+  for (let s = 0; s < on.length; s++) {
+    if (!on[s]) continue;
+    const stack = [s], rows = new Map();
+    on[s] = 0;
+    while (stack.length) {
+      const p = stack.pop(), x = p % gw, y = (p - x) / gw, r = rows.get(y);
+      if (!r) rows.set(y, [x, x, 1]); else { r[0] = Math.min(r[0], x); r[1] = Math.max(r[1], x); r[2]++; }
+      for (const q of [x > 0 ? p - 1 : -1, x < gw - 1 ? p + 1 : -1, p - gw, p + gw]) if (q >= 0 && q < on.length && on[q]) { on[q] = 0; stack.push(q); }
+    }
+    if (rows.size >= 3) blobs.push(rows);
+  }
+  const span = rows => { const ys = [...rows.keys()], r = [...rows.values()]; return [Math.min(...r.map(v => v[0])), Math.min(...ys), Math.max(...r.map(v => v[1])) + 1, Math.max(...ys) + 1]; };
+  const parts = blobs.map(rows => ({ rows, box: span(rows) })).sort((a, b) => b.box[3] - a.box[3]), cones = [];
+  for (const { rows, box } of parts) {
+    if (box[3] - box[1] < gh * 0.05) continue;      // 紅色碎點很多的畫面，每一點都比對會拖慢手機
+    // 白色反光帶把錐切成上下兩截：把正上方、比較窄的那一截接回來
+    let all = new Map(rows), [x1, y1, x2, y2] = box;
+    for (const up of parts) {
+      const [a, b, c, d] = up.box, mid = (a + c) / 2;
+      if (d <= y1 && y1 - d <= 0.5 * (y2 - y1) && c - a < x2 - x1 && mid > x1 && mid < x2) { all = new Map([...all, ...up.rows]); y1 = b; }
+    }
+    const height = y2 - y1, width = x2 - x1;
+    if (height < gh * 0.08 || height < 1.4 * width || height > 3.3 * width) continue;
+    const k = Math.max(1, Math.floor(height / 4)), part = (from, to) => [...all].filter(([y]) => y >= from && y < to).map(e => e[1]);
+    const mean = (rs, f) => rs.reduce((sum, r) => sum + f(r), 0) / Math.max(1, rs.length), top = part(y1, y1 + k), low = part(y2 - k, y2);
+    const middle = part(y1 + k, y2 - k), count = r => r[2], center = r => (r[0] + r[1]) / 2;
+    if (!top.length || !middle.length || mean(top, count) > 0.65 * mean(low, count)) continue;
+    if (mean(middle, count) < mean(top, count) || mean(middle, count) > mean(low, count)) continue;
+    if (Math.abs(mean(top, center) - mean(low, center)) > 0.2 * width) continue;
+    if (mean([...all.values()], r => r[2] / (r[1] - r[0] + 1)) < 0.8) continue;      // 每一列都要幾乎填滿：招牌文字、花紋不是
+    cones.push([x1, y1, x2, y2].map(v => v * step));
+  }
+  return cones;
+}
+
 // rgba：畫面像素（Uint8ClampedArray）；回傳 "red" / "yellow" / "green" / null（分不出來）
 export function trafficLightColor(rgba, frameWidth, box) {
   const [bx1, by1, bx2, by2] = box.map(Math.round);
