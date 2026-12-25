@@ -2,6 +2,7 @@
 // 全部在手機瀏覽器裡執行，不需要電腦、不需要 Python，影像也不會離開手機。
 import { C, loadSettings, SETTINGS_OVERRIDES } from "./config.js";
 import { riskColor, focalPx } from "./analysis.js";
+import * as Motion from "./motion.js";
 import { AlertEngine, frameSummary, sceneSummary } from "./alerts.js";
 import { AudioOutput } from "./audio.js";
 import { DepthWorker } from "./depth.js";
@@ -9,6 +10,10 @@ import { drawOverlay } from "./overlay.js";
 import { qrSvg } from "./qr.js";
 import { FieldLog } from "./fieldlog.js";
 import { cameraPitchDeg } from "./motion.js";
+// detector.js 要用的小檔先載好：Safari 不會重新下載「失敗過的內層檔案」，按開始後才失敗就得重新整理；在這裡失敗會自動重新整理（見 index.html）
+import "./tracker.js";
+import "./hybrid.js";
+import "./scene.js";
 // detector.js 與 yolo.js 會從 CDN 載入 ONNX Runtime，放到按下開始才載入：
 // 寫在最上面的話，沒有網路時整個程式都載不起來，大按鈕按了沒反應，也沒有語音能說明原因
 let HazardDetector = null, YoloSegmenter = null;
@@ -27,11 +32,13 @@ let lastTracks = [], lastHazards = [], hasFrame = false, stopArmed = 0, stopTime
 let overlayState = null, overlayRaf = 0, gyroLive = null, gyroLiveAt = -Infinity;
 // 分成短句：可以在句子之間示範提示音，警報也能隨時打斷；很長的一句在部分瀏覽器會念到一半停掉
 const GUIDE_STEPS = [
-  "操作說明。請把手機直立固定在胸前，鏡頭朝向前方，螢幕保持開著。",
-  "警示分三級。聽到「注意」，代表約 3 秒內可能撞上。聽到「危險」，代表約 2 秒。聽到「停」，代表快撞上了，請立刻停下。",
+  "操作說明。請把手機直立固定在胸前，鏡頭朝向前方，螢幕保持開著。手機歪了會提醒，但鏡頭轉向左邊或右邊，系統不會發現，請定時確認。",
+  "警示分三級。聽到「注意」，代表約 3 秒內可能撞上。聽到「危險」，代表約 2 秒。聽到「停」，代表快撞上了，請立刻停下。聽到「很近」，代表人或車就在身邊，但不一定會撞上。",
   "這是警示音，越急代表越近，長音最近。戴耳機時，聲音從物體那一側傳來。",
   () => { audio.demoAlarm(); return 1800; },
-  "這是系統正常的提示音，大約每 10 秒一聲。",
+  "停在車子旁邊不動時，會改成每 3 秒一聲輕響，代表車子還在旁邊。",
+  () => { audio.demoCalm(); return 700; },
+  "這是系統還在運作的提示音，大約每 10 秒一聲。它不代表前方安全，沒有聲音也不代表安全。",
   () => { audio.statusTone(); return 700; },
   "這是暫時沒有偵測的提示音，聽到它代表目前沒有保護。",
   () => { audio.lostTone(); return 900; },
@@ -66,24 +73,37 @@ function savePrefs() {
 }
 const fieldlog = new FieldLog();
 // Heard It Come：混合系統的模型（約 60 KB）。載入失敗就照原本的數學判斷，偵測不會因此停擺
-let hybridSpec = null;
-const hybridReady = fetch("models/hybrid-model.json").then(r => (r.ok ? r.json() : null)).then(s => { hybridSpec = s; return s; })
-  .catch(() => null);
-let fpsCount = 0, fpsT = performance.now(), fps = 0, lastPerfLog = 0;
+// 訊號很弱時連線會一直掛著不報錯：最多等 20 秒，不能讓「開始」永遠停在啟動中；這次沒載到，下次按開始再試
+let hybridSpec = null, hybridLoading = null;
+function loadHybrid() {
+  if (hybridSpec) return Promise.resolve();
+  if (hybridLoading) return hybridLoading;
+  // 不用 AbortSignal.timeout：iOS 15 以前沒有，而這段在網頁一載入就執行，出錯的話整個 App 都打不開
+  const late = new Promise((_, no) => setTimeout(() => no(new Error("等了 20 秒還沒下載完")), 20000));
+  return hybridLoading = Promise.race([fetch("models/hybrid-model.json").then(r => (r.ok ? r.json() : null)), late])
+    .then(s => { if (s?.model?.trees && s.const && s.calibrator) hybridSpec = s; })
+    .catch(e => console.warn("AI 判斷模型沒有載入，先用純數學判斷", e)).finally(() => { hybridLoading = null; });
+}
+loadHybrid();
+let fpsCount = 0, fpsT = performance.now(), fps = 0, lastPerfLog = 0, beepLogged = false, sceneSaying = [];   // sceneSaying：正在念、還沒念完的燈號／斑馬線
 const shownWarnings = new Set();
 
 // ---------- 陀螺儀：鏡頭轉動造成的畫面位移，從物體速度中扣掉 ----------
 // 換算成畫面座標的「偏航、俯仰」角速度（rad/s），正值代表背景往右／往下移
 let gyroSum = [0, 0], gyroCount = 0, lastFastTurn = -Infinity;
 let tiltRatio = 0, tiltSince = null, lastTiltVoice = -Infinity, tiltGap = 20000, uprightSince = null, tiltTold = false;
-let gravitySeen = false;
+let gravitySeen = false, gravityXY = [0, 0], rollBad = false, toldRoll = false;
+// 用 ?.：訊號弱時可能拿到快取裡舊版的 motion.js，沒有這個功能就照原本的警示
+const steps = Motion.StepSensor ? new Motion.StepSensor() : null;
+const walkingNow = () => steps?.walking(performance.now()) ?? null;
 // 鏡頭俯仰角（度）；沒有加速度計時為 null，紀錄與畫面就不寫
 const pitchDeg = () => (gravitySeen ? cameraPitchDeg(tiltRatio, isIOS) : null);
 function onMotion(e) {
   const a = e.accelerationIncludingGravity;
   if (a && a.z != null) {
     const n = Math.hypot(a.x, a.y, a.z);
-    if (n > 5) { tiltRatio = 0.9 * tiltRatio + 0.1 * a.z / n; gravitySeen = true; }
+    steps?.add(a, performance.now());
+    if (n > 5) { tiltRatio = 0.9 * tiltRatio + 0.1 * a.z / n; gravityXY = [0.9 * gravityXY[0] + 0.1 * a.x / n, 0.9 * gravityXY[1] + 0.1 * a.y / n]; gravitySeen = true; }
   }
   const r = e.rotationRate;
   if (!r || r.beta == null || r.gamma == null) return;
@@ -91,7 +111,7 @@ function onMotion(e) {
   const angle = ((raw % 360) + 360) % 360;
   if (Math.hypot(r.beta, r.gamma) > C.OVERLAY_HIDE_TURN_DEG_S) {
     lastFastTurn = performance.now();
-    $("overlay").style.visibility = "hidden";
+    if (!isIOS) $("overlay").style.visibility = "hidden";
   }
   const b = r.beta * Math.PI / 180, g = r.gamma * Math.PI / 180;
   const [yaw, pitch] = angle === 90 ? [b, -g] : angle === 270 ? [-b, g] : angle === 180 ? [-g, -b] : [g, b];
@@ -100,11 +120,13 @@ function onMotion(e) {
   gyroLive = gyroLive && performance.now() - gyroLiveAt < 200 ? [0.5 * gyroLive[0] + 0.5 * yaw, 0.5 * gyroLive[1] + 0.5 * pitch] : [yaw, pitch];
   gyroLiveAt = performance.now();
 }
+let motionDenied = false;      // 使用者沒有允許動作感測器：手機拿歪不會提醒、晃動補償只剩背景比對，要說出來
 async function enableGyro() {
+  motionDenied = false;
   try {
     // iPhone 必須在使用者點擊時取得權限
     if (window.DeviceMotionEvent && typeof DeviceMotionEvent.requestPermission === "function") {
-      if (await DeviceMotionEvent.requestPermission() !== "granted") return;
+      if (await DeviceMotionEvent.requestPermission() !== "granted") { motionDenied = true; return; }
     }
     window.addEventListener("devicemotion", onMotion);
   } catch (e) { /* 沒有陀螺儀時改用背景位移比對 */ }
@@ -113,20 +135,23 @@ async function enableGyro() {
 setInterval(() => {
   if (!running || !everAlive) { tiltSince = null; return; }
   const now = performance.now();
-  if (Math.abs(tiltRatio) < 0.6) {
+  const pitchBad = Math.abs(tiltRatio) >= 0.6, roll = gravitySeen ? Motion.cameraRollDeg?.(...gravityXY, screen.orientation?.angle ?? window.orientation ?? 0) ?? 0 : 0;
+  rollBad = !pitchBad && roll > (rollBad || tiltTold ? C.ROLL_OK_DEG : C.ROLL_WARN_DEG);      // 朝天或朝地時量不準左右歪，先提醒前後
+  if (!pitchBad && !rollBad) {
     tiltSince = null;
     if (uprightSince == null) uprightSince = now;
-    if (tiltTold && now - uprightSince >= 1000) { tiltTold = false; audio.say("方向好了", 0); }
+    if (tiltTold && now - uprightSince >= 1000 && !audio.speaking()) { tiltTold = false; audio.say("方向好了", 0); }
     if (now - uprightSince >= 30000) tiltGap = 20000;
     return;
   }
   uprightSince = null;
   if (tiltSince == null) tiltSince = now;
-  if (now - tiltSince >= 3000 && now - lastTiltVoice >= tiltGap) {
-    lastTiltVoice = now; tiltTold = true; tiltGap = Math.min(tiltGap * 3, 300000);
+  if (now - tiltSince >= 3000 && (now - lastTiltVoice >= tiltGap || pitchBad && toldRoll) && !audio.speaking()) {      // 正在念別句時會被丟掉，卻記成念過了：等念完再說
+    lastTiltVoice = now; tiltTold = true; toldRoll = rollBad;      // 剛說過左右歪，不能擋住更嚴重的朝天、朝地
+    tiltGap = Math.min(tiltGap * 3, 300000);
     // 螢幕朝上時鏡頭朝地；iPhone 回報的 z 正負號跟 Android 相反
     const cameraDown = isIOS ? tiltRatio < 0 : tiltRatio > 0;
-    audio.say(cameraDown ? "鏡頭朝向地面，請把手機立起來" : "鏡頭朝向天空，請把手機往下壓", 0);
+    audio.say(rollBad ? "手機歪向一邊，請把手機扶正" : cameraDown ? "鏡頭朝向地面，請把手機立起來" : "鏡頭朝向天空，請把手機往下壓", 0);
   }
 }, 500);
 function takeGyro() {
@@ -139,19 +164,21 @@ function takeGyro() {
 // ---------- 鏡頭監看：來電或其他 App 搶走鏡頭時，畫面會停住但不會有任何錯誤 ----------
 let lastVideoTime = -1, lastVideoChange = 0, cameraRestarting = false, videoFrozen = false;
 const CAMERA_OPTIONS = { video: { facingMode: { ideal: "environment" }, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false };
+function cameraLive() {      // 被搶走時軌道會結束或靜音，畫面變全黑
+  const track = stream && stream.getVideoTracks()[0];
+  return !!track && track.readyState === "live" && !track.muted;
+}
 setInterval(async () => {
   const now = performance.now();
   if (!running || document.hidden) { lastVideoChange = now; return; }
-  const track = stream && stream.getVideoTracks()[0];
-  const trackOk = track && track.readyState === "live" && !track.muted;   // 被搶走時軌道會結束或靜音
-  if (trackOk && video.currentTime !== lastVideoTime) {
+  if (cameraLive() && video.currentTime !== lastVideoTime) {
     lastVideoTime = video.currentTime;
     lastVideoChange = now;
     if (videoFrozen) {
       videoFrozen = false;
       lastResultAt = now;
       // 中斷期間物體都動過了，幀率統計也不算數
-      inFlight.catch(() => {}).then(() => { if (running) { detector.reset(); engine = new AlertEngine(); } });
+      inFlight.catch(() => {}).then(() => { if (running) { detector?.reset(); engine = new AlertEngine(); } });
     }
     return;
   }
@@ -162,12 +189,16 @@ setInterval(async () => {
   if (cameraRestarting) return;
   cameraRestarting = true;
   try {
-    const fresh = await navigator.mediaDevices.getUserMedia(CAMERA_OPTIONS);
+    // 系統可能一直不回應：最多等 15 秒就放棄，下一輪再試；晚到的鏡頭要關掉，不能兩個一起佔著
+    const asked = navigator.mediaDevices.getUserMedia(CAMERA_OPTIONS);
+    let late = false;
+    asked.then(s => { if (late) s.getTracks().forEach(t => t.stop()); }, () => {});
+    const fresh = await Promise.race([asked, new Promise((_, no) => setTimeout(() => { late = true; no(new Error("鏡頭沒有回應")); }, 15000))]);
     if (running) {
       if (stream) stream.getTracks().forEach(t => t.stop());
       stream = fresh;
       video.srcObject = fresh;
-      await video.play();
+      video.play().catch(() => {});      // 不等它：省電模式時可能一直不回應，有沒有畫面由上面的 currentTime 判斷
     } else {
       fresh.getTracks().forEach(t => t.stop());
     }
@@ -186,6 +217,20 @@ function setBanner(kind, text) {
   b.className = kind;
   if (b.textContent !== text) b.textContent = text;
 }
+// 載入進度條（0～100，不顯示百分比）：畫面上的條有自己的節奏，平滑地追真正的進度 at；等待時慢慢靠近 cap，不會停住不動；最後加速跑滿。
+// 只前進不後退，也不會在真的準備好之前跑滿；純粹是畫面，不會拖慢載入。不給文字就收起來，下次從頭開始
+let loadTimer = null, loadAt = 0, loadCap = 0;
+function setLoading(text, at = 0, cap = at) {
+  const bar = $("loadBar");
+  $("loading").hidden = !text;
+  if (!text) { clearInterval(loadTimer); loadTimer = null; bar.value = loadAt = loadCap = 0; return; }
+  $("loadStep").textContent = text;
+  loadAt = Math.max(loadAt, at); loadCap = Math.max(loadCap, cap, loadAt);
+  if (!loadTimer) loadTimer = setInterval(() => {
+    bar.value += bar.value < loadAt ? Math.max(0.4, (loadAt - bar.value) * 0.2) : (loadCap - bar.value) * 0.004;
+    if (bar.value >= 100) { clearInterval(loadTimer); setTimeout(() => { if (loadAt >= 100) setLoading(null); }, 250); }
+  }, 50);
+}
 function setBar(id, ratio, color) {
   const f = $(id).firstElementChild;
   f.style.width = (Math.max(0, Math.min(1, ratio)) * 100) + "%";
@@ -203,19 +248,18 @@ function setupTicks() {
       bar.appendChild(t);
     }
   };
-  put("speedBar", [C.GROWTH_WALK_MAX_PCT_S / C.GROWTH_GAUGE_MAX_PCT_S, C.GROWTH_RUN_MIN_PCT_S / C.GROWTH_GAUGE_MAX_PCT_S]);
+  put("speedBar", [C.SPEED_FAST_M_S / C.SPEED_GAUGE_MAX_M_S]);
   put("probBar", [C.PROBABILITY_ORANGE_PCT / 100, C.PROBABILITY_RED_PCT / 100]);
   put("distBar", [C.PROXIMITY_ORANGE_RATIO / C.PROXIMITY_FULL_RATIO, C.PROXIMITY_RED_RATIO / C.PROXIMITY_FULL_RATIO]);
 }
-const levelOfSpeed = { slow: "GREEN", medium: "ORANGE", fast: "RED" };
 
 function updatePanel(summary, update, staticHazards) {
   const sp = summary.fastest;
   if (sp) {
-    const c = C.LEVEL_COLORS[levelOfSpeed[sp.level]];
-    setBar("speedBar", sp.pct / C.GROWTH_GAUGE_MAX_PCT_S, c);
-    setValue("speedValue", sp.text, sp.level !== "slow" ? c : "");
-    $("speedDetail").textContent = `${sp.label}｜速度指數 ${Math.round(sp.pct)}`;
+    const fast = sp.ms >= C.SPEED_FAST_M_S, c = C.LEVEL_COLORS[fast ? "ORANGE" : "GREEN"];
+    setBar("speedBar", (sp.ms ?? 0) / C.SPEED_GAUGE_MAX_M_S, c);
+    setValue("speedValue", sp.ms == null ? "--" : `${sp.ms.toFixed(1)} m/s`, fast ? c : "");
+    $("speedDetail").textContent = `${sp.label}｜${sp.ms == null ? "測量中" : sp.ms < C.GROUND_MIN_SPEED_M_S ? "幾乎沒動" : sp.lateral ? "橫越" : sp.receding ? "遠離中" : "靠近中"}`;
   } else {
     setBar("speedBar", 0, C.LEVEL_COLORS.GREEN); setValue("speedValue", "--"); $("speedDetail").textContent = "尚無偵測物體";
   }
@@ -224,19 +268,18 @@ function updatePanel(summary, update, staticHazards) {
     const c = riskColor(r.probability);
     setBar("probBar", r.probability / 100, c);
     setValue("probValue", Math.round(r.probability) + "%", r.probability >= C.PROBABILITY_ORANGE_PCT ? c : "");
-    $("probDetail").textContent = [r.label, r.reason, r.ttc != null ? `TTC ${r.ttc.toFixed(1)} 秒` : ""].filter(Boolean).join("｜");
+    $("probDetail").textContent = [r.label, r.ttc != null ? `約 ${r.ttc.toFixed(1)} 秒後撞上` : r.reason].filter(Boolean).join("｜");
   } else {
     setBar("probBar", 0, C.LEVEL_COLORS.GREEN); setValue("probValue", "--"); $("probDetail").textContent = "尚無碰撞風險";
   }
-  const p = summary.person;
+  const p = summary.nearest;
   if (p) {
-    const c = C.LEVEL_COLORS[p.level];
-    setBar("distBar", p.occupancy / C.PROXIMITY_FULL_RATIO, c);
-    setValue("distValue", C.PROXIMITY_TEXT[p.level], c);
-    $("distDetail").textContent = [C.DIRECTION_TEXT[p.direction] + "行人", `佔畫面 ${Math.round(p.occupancy * 100)}%`,
-      Number.isFinite(p.distanceM) ? `約 ${p.distanceM.toFixed(1)} 公尺` : ""].filter(Boolean).join("｜");
+    const c = C.ALERT_COLORS[p.level];     // 和框同一個顏色：同一個人不能框是綠的、這裡是紅的
+    setBar("distBar", p.fill, c);
+    setValue("distValue", Number.isFinite(p.distanceM) ? `${p.distanceM.toFixed(1)} 公尺` : C.PROXIMITY_TEXT[p.proximity], c);
+    $("distDetail").textContent = [p.label, C.DIRECTION_TEXT[p.direction]].filter(Boolean).join("｜");
   } else {
-    setBar("distBar", 0, C.LEVEL_COLORS.GREEN); setValue("distValue", "--"); $("distDetail").textContent = "尚未偵測到行人";
+    setBar("distBar", 0, C.LEVEL_COLORS.GREEN); setValue("distValue", "--"); $("distDetail").textContent = "尚無偵測物體";
   }
   // 字條用 bannerOn：前方已經沒有東西時很快收掉（語音的解除判斷另用 alarmOn）
   const staticText = update.bannerOn.static && (staticHazards[0] ? staticHazards[0].label : "前方障礙");
@@ -319,6 +362,7 @@ setInterval(() => {
   if (lostSince == null) {
     lostSince = now;
     audio.beep = null;
+    clearPicture();
     setConn("bad", state === "camera" ? "鏡頭中斷" : "辨識卡住");
   }
   setBanner("lost", LOST_TEXT[state]);   // 「沒有保護」要和光線不足等一般提醒（warn）分得出來
@@ -355,7 +399,7 @@ async function loop(id) {
   if (!running || id !== runId) return;
   const started = performance.now();
   try {
-    if (video.readyState >= 2 && video.videoWidth && !document.hidden && !videoFrozen) {
+    if (video.readyState >= 2 && video.videoWidth && !document.hidden && !videoFrozen && cameraLive()) {   // 斷掉後的黑畫面不能拿去判斷「太暗」
       inFlight = processFrame(started / 1000, id);
       await withWatchdog(inFlight);
     }
@@ -429,7 +473,9 @@ function paintOverlay() {
   });
   // 靜態障礙不會自己動，只跟著手機轉動移動
   const staticHazards = s.staticHazards.map(hz => ({ ...hz, box: shiftBox(hz.box, cvx * dt, cvy * dt) }));
-  drawOverlay(octx, s.w, s.h, tracks, { pathCenterX: s.pathCenterX, staticHazards, lights: s.lights });
+  // iPhone 的影片圖層尺寸有時沒跟上，預覽被壓扁、上下多出黑邊、框對不上（12/25 實機截圖）：直接畫辨識讀取的同一個來源。轉太快時只留畫面不畫框
+  const turning = isIOS && performance.now() - lastFastTurn < 300;
+  drawOverlay(octx, s.w, s.h, turning ? [] : tracks, { pathCenterX: s.pathCenterX, staticHazards: turning ? [] : staticHazards, lights: turning ? [] : s.lights, frame: isIOS ? video : null });
 }
 
 async function processFrame(now, id) {
@@ -459,6 +505,7 @@ async function processFrame(now, id) {
   // 真的算出第一幀才說準備好；真的又有結果才說恢復，不能說了卻其實還沒恢復
   if (!everAlive) {
     everAlive = true;
+    setLoading("準備好了", 100);
     try { localStorage.removeItem("blindnav-loading"); } catch (e) { /* 無痕模式 */ }
     setConn("ok", "偵測中");
     announceReady();
@@ -466,10 +513,12 @@ async function processFrame(now, id) {
   else if (resumePending) audio.say(C.RESUME_TEXT, 3, true);
   resumePending = false;
   const update = engine.update(tracks, now, audio.alarmSpeaking(),
-    { brightness: detector.brightness, frameWidth: w, staticHazards });
+    { brightness: detector.brightness, frameWidth: w, staticHazards, walking: walkingNow() });
 
   // 分析已暫停時不能繼續響舊的警示音（這一幀可能是暫停前就開始算的）
-  audio.beep = (videoFrozen || document.hidden) ? null : update.beep;
+  // 語音也一樣：「偵測已暫停」剛念完又喊「停」，使用者會以為還有保護
+  const paused = videoFrozen || document.hidden;
+  audio.beep = paused ? null : update.beep;
   audio.beepPan = update.beepPan;
   if (update.hush) audio.hush();   // 前方已經沒有危險：念到一半的警報不要再念完
   cameraBlocked = update.cameraBlocked;
@@ -479,12 +528,21 @@ async function processFrame(now, id) {
   // 碰撞或靠近的警示音在響、這一幀有警報、或正在念警報時都不念，不能蓋過或延後「注意／危險／停」
   const alarmBusy = update.beep || update.speech.some(([, pri]) => pri >= C.SPEECH_PRIORITY.speed) || audio.speakingPri > 0;
   const sceneLines = prefs.mode === "voice" && !alarmBusy ? detector.sceneSpeech.map(cue => [cue.text, C.SPEECH_PRIORITY.scene]) : [];
-  const said = update.speech.concat(sceneLines);
+  if (alarmBusy || paused) detector.scene.unsaid(detector.sceneSpeech);
+  // 燈號念到一半被警報打斷、或排不進去：也算沒念過
+  if (sceneSaying.length && audio.enabled && audio.currentUtterance?.pri !== C.SPEECH_PRIORITY.scene) { detector.scene.unsaid(sceneSaying); sceneSaying = []; }
+  const said = paused ? [] : update.speech.concat(sceneLines);
   for (const [text, pri] of said) {
-    if (prefs.mode !== "voice" && !((pri === 0 && text !== C.CLEAR_TEXT) || pri >= 4)) continue;
-    audio.say(text, pri);
+    // 紀錄和有沒有念無關：「只有嗶聲」模式不念「注意／危險」，但警報是真的發了，不記的話實測數據會少一大半
     if (prefs.fieldlog && pri > 0) fieldlog.alert(text, alertKind(text, pri), alertTarget(tracks), fps, pitchDeg());
+    if (prefs.mode !== "voice" && !((pri === 0 && text !== C.CLEAR_TEXT) || pri >= 4)) continue;
+    if ([C.CAMERA_BLOCKED_TEXT, C.LOW_LIGHT_TEXT, C.LOW_FPS_TEXT].includes(text)) audio.sayUntilHeard(text, pri);
+    else if (pri === C.SPEECH_PRIORITY.scene) { sceneSaying = detector.sceneSpeech; audio.say(text, pri, false, () => { sceneSaying = []; }); }
+    else audio.say(text, pri);
   }
+  // 開始嗶、卻沒有對應句子的警報也記一筆，陪走的人按「標記誤報」才標得到它
+  if (prefs.fieldlog && audio.beep && !beepLogged && !said.some(([, pri]) => pri > 0)) fieldlog.alert("（只有嗶聲）", "嗶聲", alertTarget(tracks), fps, pitchDeg());
+  beepLogged = !!audio.beep;
   for (const [text, dir] of update.alerts) {
     console.info("[警報]", text, dir ? C.DIRECTION_TEXT[dir] : "");
     window.blindnavLog?.("alert", { text, dir, tracks: tracks.slice(0, 6).map(tr => [tr.rawLabel, tr.box, Number.isFinite(tr.ttcSec) ? +tr.ttcSec.toFixed(1) : null, tr.proximityLevel]) });
@@ -495,7 +553,7 @@ async function processFrame(now, id) {
     cameraV: [detector.cameraMotion.vx, detector.cameraMotion.vy] };
   paintOverlay();
   if (!overlayRaf) overlayRaf = requestAnimationFrame(renderOverlay);
-  $("overlay").style.visibility = performance.now() - lastFastTurn < 300 ? "hidden" : "visible";
+  if (!isIOS) $("overlay").style.visibility = performance.now() - lastFastTurn < 300 ? "hidden" : "visible";
   updatePanel(frameSummary(tracks), update, staticHazards);
   showWarnings();
 
@@ -513,17 +571,20 @@ async function processFrame(now, id) {
   if (t - fpsT >= 1000) { fps = fpsCount * 1000 / (t - fpsT); fpsCount = 0; fpsT = t; }
   // 實驗四：實測紀錄開著時，每 FIELDLOG_PERF_SEC 秒記一次幀率與每幀耗時
   if (prefs.fieldlog && fps > 0 && t - lastPerfLog >= C.FIELDLOG_PERF_SEC * 1000) {
-    fieldlog.perf({ fps, ms: procMs, yolo: yolo.backend, depth: !!depth?.ready, pitch: pitchDeg() });
+    fieldlog.perf({ fps, ms: procMs, yolo: yolo.backend, depth: !!depth?.ready, pitch: pitchDeg(), focal: detector.measuredFocal });
     lastPerfLog = t;
   }
   const motion = { gyro: "陀螺儀", flow: "背景比對", "gyro+flow": "陀螺儀＋背景比對" }[detector.cameraMotion.source];
   $("stats").textContent = `${fps.toFixed(1)} FPS · 每幀 ${procMs.toFixed(0)} ms · YOLO ${yolo.backend.toUpperCase()} `
     + `${detector.lastDetectMs.toFixed(0)} ms · ${depthStatus()}` + (motion ? ` · 晃動補償：${motion}` : "")
     + (pitchDeg() != null ? ` · 鏡頭俯仰 ${pitchDeg().toFixed(1)}°` : "")
+    + ({ true: " · 走動中", false: " · 停著" }[walkingNow()] ?? "")
+    + (detector.measuredFocal ? ` · 量到的焦距 ${detector.measuredFocal.toFixed(0)}（目前用 ${C.AUTO_FOCAL ? "量到的" : C.CAMERA_FOCAL_LENGTH_PX}）` : "")
     + (detector.hybrid ? " · 判斷：AI 混合" : " · 判斷：純數學（AI 模型未載入）");
 }
 
-// ---------- 載入模型（第一次約 20～35 MB，之後從瀏覽器快取讀取）----------
+// ---------- 載入模型（第一次約 20～50 MB，之後從瀏覽器快取讀取）----------
+// 進度條的分配：程式檔到 5、下載辨識模型到 70、準備模型到 85、（有顯示晶片時）頭上障礙模型到 99、第一格算出來才是 100
 let yoloLoading = null;
 async function loadModels(id) {
   if (yolo) return;
@@ -531,23 +592,33 @@ async function loadModels(id) {
   await yoloLoading;
 }
 async function loadYolo(id) {
-  const modules = await Promise.all([import("./detector.js"), import("./yolo.js")]);
+  setLoading("正在準備", 0, 5);
+  // 程式檔下載失敗一次很常見（訊號差）：自己再試兩次，不要叫使用者重按
+  let modules;
+  for (let left = 2; !modules; left--) {
+    try {
+      await import("./ort.js");     // 由內往外一個一個載：當成內層檔案失敗的話 Safari 不會再下載
+      const yoloFile = await import("./yolo.js");
+      modules = [await import("./detector.js"), yoloFile];
+    }
+    catch (e) { if (!left || id !== runId) throw e; await new Promise(ok => setTimeout(ok, 1500)); }
+  }
   HazardDetector = modules[0].HazardDetector;
   YoloSegmenter = modules[1].YoloSegmenter;
-  setConn("wait", "下載辨識模型…");
-  setBanner("idle", "下載辨識模型…（第一次約 20～35 MB，建議連 Wi-Fi）");
+  setConn("wait", "載入中…");
+  setBanner("idle", "載入中…");
+  setLoading("正在下載", 5, 13);
   // 第一次下載可能要一兩分鐘，看不到進度條的人要用聽的才知道還在動
   let percent = null;
   const tick = setInterval(() => {
     if (id !== runId) return;     // 已經按了停止，不要再報進度
-    audio.say(percent == null ? "還在下載，請稍候" : percent >= 100 ? "下載好了，正在準備" : `已下載百分之 ${percent}`, 0);
+    audio.say(percent >= 100 ? "下載好了，正在準備" : "還在下載，請稍候", 0);
   }, 15000);
   try {
     yolo = await YoloSegmenter.load(p => {
       if (Number.isFinite(p)) {
         percent = Math.round(p * 100);
-        // 下載完還要準備一段時間：停在 100% 看起來像當掉
-        setBanner("idle", percent >= 100 ? "下載好了，正在準備辨識模型，請稍候…" : `下載辨識模型… ${percent}%`);
+        if (percent >= 100) setLoading("正在準備", 70, 85); else setLoading("正在下載", 5 + p * 65, Math.min(70, 13 + p * 65));
       }
     });
   } finally {
@@ -557,12 +628,17 @@ async function loadYolo(id) {
 
 // ---------- 啟動／停止（iPhone 規定聲音必須在使用者點擊後才能播放）----------
 let wakeLock = null;
+const SCREEN_MAY_LOCK = "這支手機可能會自動鎖定螢幕，螢幕一關偵測就會停止，請把自動鎖定關閉。";
 async function requestWakeLock() {
   try {
     wakeLock = await navigator.wakeLock?.request("screen");
     // 省電模式等原因可能讓系統收回：螢幕一關偵測就停，要馬上要回來
     wakeLock?.addEventListener("release", () => { if (running && !document.hidden) requestWakeLock(); });
-  } catch (e) { /* 不支援時略過 */ }
+  } catch (e) {
+    // 用到一半才開省電模式：原本要到的被收回、又要不回來，要說一次
+    if (wakeLock && running && !document.hidden) audio.say(SCREEN_MAY_LOCK, 1, true);
+    wakeLock = null;
+  }
 }
 
 // iPhone 切換 App 或鎖定螢幕時鏡頭一定會停；回到頁面時重新取得常亮並用語音告知已恢復
@@ -584,7 +660,7 @@ document.addEventListener("visibilitychange", () => {
     hasFrame = false;
     lastResultAt = lastVideoChange = performance.now();
     resumePending = everAlive;
-    inFlight.catch(() => {}).then(() => { if (running) { detector.reset(); engine = new AlertEngine(); } });
+    inFlight.catch(() => {}).then(() => { if (running) { detector?.reset(); engine = new AlertEngine(); } });
   }
 });
 
@@ -603,14 +679,17 @@ function announceReady() {
   const steps = ["準備好了，開始偵測。"];
   // 威脅模型 R02：設定被 settings.json 改過時要讓使用者知道，不能悄悄生效
   if (SETTINGS_OVERRIDES.length) steps.push(`注意，這次用的是自訂設定，改了 ${SETTINGS_OVERRIDES.length} 項。`);
+  if (!detector.hybrid) steps.push("AI 判斷沒有載入，這次只用數學判斷，突然出現的人可能來不及提醒。停止後再按開始會重試。");
+  if (motionDenied) steps.push("沒有動作感測器的權限，手機拿歪時不會提醒。重新整理網頁後再按開始，可以重新允許。");
   if (frontCamera) steps.push("目前用的是前鏡頭，請改用有後鏡頭的手機。");
-  if (!navigator.wakeLock) steps.push("這支手機可能會自動鎖定螢幕，螢幕一關偵測就會停止，請把自動鎖定關閉。");
+  // 省電模式會拒絕：功能在，但螢幕照樣會關，所以看有沒有真的要到
+  if (!wakeLock || wakeLock.released) steps.push(SCREEN_MAY_LOCK);
   // 新的 iPhone 也走這條路，速度不一定慢：只說真正的差別。真的太慢時，警報規則會另外說「偵測變慢」
   // 威脅模型 R05：網址的 ?nogpu 會關掉深度偵測（別人傳的連結或 QR 也可能帶著），要說出原因
   const forcedCpu = new URLSearchParams(location.search).has("nogpu") && !!navigator.gpu;
   if (yolo.backend === "wasm" && !C.DEPTH_ON_WASM) steps.push(forcedCpu ? "網址設定成不用顯示晶片，所以不會提醒頭上的障礙。" : "這支手機不會提醒頭上的障礙。");
   else if (depth && !depthReadyTold) steps.push("頭上障礙的偵測還在載入，行人和車輛已經可以偵測。");
-  audio.speakSteps(steps);
+  audio.speakSteps(steps, true);
   $("banner").focus();
 }
 $("startBtn").onclick = async () => {
@@ -683,20 +762,27 @@ $("startBtn").onclick = async () => {
     if (id !== runId) return;           // 載入模型時已經按了停止
     // 只有 WASM 的手機每秒僅約 4 幀（報告實驗四），運算要留給碰撞偵測
     if (C.DEPTH_ENABLED && !depth && (yolo.backend !== "wasm" || C.DEPTH_ON_WASM)) { depth = new DepthWorker(); depth.start(); }
-    await hybridReady;
-    if (!detector) { detector = new HazardDetector(yolo, depth); detector.useHybrid(hybridSpec); }
+    await loadHybrid();
+    if (id !== runId) return;
+    if (!detector) detector = new HazardDetector(yolo, depth);
+    if (!detector.hybrid) detector.useHybrid(hybridSpec);
     detector.reset();
     engine = new AlertEngine();
     lastTracks = []; lastHazards = []; hasFrame = false;
     running = true;
-    if (prefs.fieldlog) fieldlog.start({ text: `${yolo.backend} ${navigator.userAgent.slice(0, 80)}` });
+    beepLogged = false;
+    if (prefs.fieldlog) fieldlog.start({ text: `${MODES[prefs.mode]} ${yolo.backend} ${navigator.userAgent.slice(0, 80)}` });
     audio.start();
     requestWakeLock();
     setConn("wait", "載入中…");
+    setBanner("idle", "載入中…");
     lastResultAt = lastStartVoice = lastVideoChange = performance.now();
     // 深度模型第一次運算會佔住顯示晶片好幾秒，辨識也會跟著停：開始走之前先做完，最多等一下，網路慢時不能讓人一直等
-    const waitUntil = performance.now() + C.DEPTH_WARMUP_WAIT_SEC * 1000;
+    const waitMs = C.DEPTH_WARMUP_WAIT_SEC * 1000, waitUntil = performance.now() + waitMs;
+    setLoading("快好了", 85, 99);
     while (depth && !depth.ready && !depth.error && performance.now() < waitUntil && id === runId) {
+      // 模型好了或時間到都會往下走，所以看兩者較快的：以前只看下載量，時間到就停在六十幾直接消失（使用者回報）
+      setLoading("快好了", 85 + 14 * Math.max(depth.progress / 2, 1 - (waitUntil - performance.now()) / waitMs));
       await new Promise(ok => setTimeout(ok, 200));
     }
     if (id !== runId) return;
@@ -734,9 +820,18 @@ function alertTarget(tracks) {
   return near.length ? near.reduce((a, b) => (b.distanceM < a.distanceM ? b : a)) : null;
 }
 
+// 沒有在看的時候（停止、鏡頭中斷、辨識卡住），舊的框和公尺數不能留在畫面上
+function clearPicture() {
+  overlayState = null; cancelAnimationFrame(overlayRaf); overlayRaf = 0;
+  octx.clearRect(0, 0, octx.canvas.width, octx.canvas.height);
+  lastTracks = []; lastHazards = []; hasFrame = false;
+  updatePanel(frameSummary([]), { bannerOn: {} }, []);
+}
+
 function stopAll() {
   if (running) fieldlog.stop();
   running = false;
+  setLoading(null);
   try { localStorage.removeItem("blindnav-loading"); } catch (e) { /* 無痕模式 */ }
   runId++;
   clearTimeout(loopTimer);
@@ -744,13 +839,11 @@ function stopAll() {
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = null;
   video.srcObject = null;
-  overlayState = null; cancelAnimationFrame(overlayRaf); overlayRaf = 0;
-  octx.clearRect(0, 0, octx.canvas.width, octx.canvas.height);   // 下次開始前不能留著舊畫面
+  clearPicture(); setBanner("idle", "準備中");   // 上一次的紅色警報不能留到下次開始
   wakeLock?.release().catch(() => {});     // 停止後螢幕可以正常關閉，省電
   wakeLock = null;
   videoFrozen = audio.paused = false;
   everAlive = false; resumePending = false; cameraBlocked = false; lostSince = null; toldLost = false;
-  lastTracks = []; lastHazards = []; hasFrame = false;
   $("app").inert = true;     // 開始畫面蓋住主畫面時，螢幕閱讀器不能摸到後面的按鈕
   setConn("wait", "已停止");
   $("intro").hidden = false;
@@ -853,14 +946,11 @@ navigator.getBattery?.().then(b => {
   const told = new Set();
   const check = () => {
     if (!running || b.charging) return;
-    for (const level of [0.2, 0.1, 0.05]) {
-      if (b.level <= level && !told.has(level)) {
-        told.add(level);
-        const left = Math.round(b.level * 100);
-        audio.say(left <= 5 ? `手機電量剩百分之 ${left}，偵測可能很快就會停止` : `手機電量剩百分之 ${left}`, 1, true);
-        break;
-      }
-    }
+    const level = [0.05, 0.1, 0.2].find(v => b.level <= v);      // 只看目前所在的那一級，剩 4% 才開始用也只念一次
+    if (!level || told.has(level)) return;
+    told.add(level);
+    const left = Math.round(b.level * 100);
+    audio.sayUntilHeard(left <= 5 ? `手機電量剩百分之 ${left}，偵測可能很快就會停止` : `手機電量剩百分之 ${left}`, 1, true);
   };
   b.addEventListener("levelchange", check);
   setInterval(check, 60000);

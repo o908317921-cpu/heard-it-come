@@ -6,6 +6,7 @@ import { HybridJudge } from "../js/hybrid.js";
 
 const spec = JSON.parse(readFileSync(new URL("../models/hybrid-model.json", import.meta.url), "utf8"));
 const fixtures = JSON.parse(readFileSync(new URL("./hybrid-fixtures.json", import.meta.url), "utf8"));
+HybridJudge.BY_WIDTH = HybridJudge.REGROWN = HybridJudge.POP_IN = false;       // v3.8、v3.9 這三條只有手機版有，Python 沒有；它們自己的測試在 street.mjs --guards
 const TOL = 1e-6;
 let frames = 0, bad = 0, edge = 0;
 const close = (a, b) => (a == null || b == null ? a == b : Math.abs(a - b) <= TOL * Math.max(1, Math.abs(b)));
@@ -72,25 +73,42 @@ for (const fx of fixtures) {
   console.log(`${ok ? "✓" : "✗"} 晃動補償：鏡頭晃 ±40 px｜落點 不晃 ${still.mf[1].toFixed(2)} m、晃＋補償 ${shaky.mf[1].toFixed(2)} m、`
     + `晃沒補償 ${noComp.mf[1].toFixed(2)} m｜AI 機率 ${still.p.toFixed(2)}／${shaky.p.toFixed(2)}／${noComp.p.toFixed(2)}`);
 }
-// 換手機（v3.2）：同一個人斜斜走來，用 4 種手機（畫面比例、鏡頭視角不同）看，AI 的碰撞機率要差不多。
-// 系統不知道是哪支手機（焦距一律當 545）。40 個比例完全和鏡頭無關；剩下的差異來自本來就要焦距才算得準的
-// 4 個距離數字（多近、預計路線的公尺數）。v3.1 的輸入是「佔畫面幾成」，廣角差 0.42；v3.2 降到 0.28。
-// shortcut: 上限 0.30 只鎖住目前的進步；手機能自動量出焦距（陀螺儀轉角對照畫面位移）後應降到 0.10
-{
-  const run = (W, z) => {
-    const judge = new HybridJudge(spec), ps = [];
-    for (let i = 0; i < 45; i++) {
-      const t = i / 15, Z = 7 - 1.3 * t, X = 0.8 - 0.25 * t, f = 545 * z, h = f * 1.7 / Z, cx = W / 2 + f * X / Z, foot = 320 + f * 1.35 / Z;
-      const out = judge.update([{ trackId: 1, rawLabel: "person", box: [cx - 0.15 * h, foot - h, cx + 0.15 * h, Math.min(foot, 639)], isPredicted: false }], t, W, 640, 1.35, 0);
-      if (out.get(1).p != null) ps.push(out.get(1).p);
+// 換手機（v3.2，v3.6 改用 60 條路線）：同一個人走來，用廣角（視角大 25%）、標準、長焦手機看，系統不知道換了手機（焦距一律當 545）。
+// 40 個比例和鏡頭無關；剩下的差異來自本來就要焦距才算得準的 4 個距離數字。
+// 以前只看一條路線的最大差距，落在哪裡很看運氣（v3.5 是 0.26，換成 60 條路線後最大 0.58），所以改看 95% 的差距與警示有沒有跟著變。
+// 只比兩支手機都完整看到人的幀：長焦視角窄，人比較早被切到，那是鏡頭的限制，不是判斷不一致。
+// 分兩種：不知道焦距（只鎖住不要更差）；自動量到焦距（AUTO_FOCAL，含 5% 誤差）後，AI 機率要幾乎相同
+for (const [name, known, limit, limitFlips] of [["不知道焦距", false, 0.20, 12], ["量到焦距（誤差 5%）", true, 0.02, 12]]) {
+  const frac = x => x - Math.floor(x), gaps = []; let flips = 0, n = 0;
+  for (let k = 0; k < 60; k++) {
+    const r = (a, b, i) => a + (b - a) * frac(Math.sin(k * 12.9898 + i * 78.233) * 43758.5453);
+    const x0 = r(-2.5, 2.5, 1), x1 = r(-1.2, 1.2, 2), z0 = r(5, 9, 3), v = r(0.8, 2, 4), H = r(1.5, 1.85, 5);
+    const run = z => {
+      const judge = new HybridJudge(spec), ps = new Map(), f = 545 * z; let first = null, cut = false;
+      if (known) judge.setFocal(f * 1.05);
+      for (let i = 0; i / 12 < z0 / v - 0.4; i++) {
+        const t = i / 12, Z = z0 - v * t, h = f * H / Z, cx = 180 + f * (x0 + (x1 - x0) * t * v / z0) / Z, foot = 320 + f * 1.3 / Z;
+        const box = [Math.max(0, cx - 0.16 * h), Math.max(0, foot - h), Math.min(359, cx + 0.16 * h), Math.min(639, foot)];
+        cut ||= box[0] <= 2 || box[2] >= 357 || box[1] <= 2 || box[3] >= 637;
+        if (box[2] - box[0] < 8) continue;
+        const j = judge.update([{ trackId: 1, rawLabel: "person", box, isPredicted: false }], t, 360, 640, 1.3, 0).get(1);
+        if (j.p != null && !cut) ps.set(i, j.p);
+        if (j.confirmed) first ??= t;
+      }
+      return { ps, first };
+    };
+    const base = run(1);
+    for (const z of [0.8, 1.25]) {
+      const o = run(z);
+      for (const [i, p] of base.ps) if (o.ps.has(i)) gaps.push(Math.abs(p - o.ps.get(i)));
+      n++;
+      if ((base.first == null) !== (o.first == null) || Math.abs((base.first ?? 0) - (o.first ?? 0)) > 0.3) flips++;
     }
-    return ps;
-  };
-  const base = run(360, 1), phones = [["3:4 畫面", 480, 1], ["廣角", 360, 0.8], ["長焦", 360, 1.25]];
-  const diffs = phones.map(([, W, z]) => { const ps = run(W, z), n = Math.min(ps.length, base.length); return Math.max(...ps.slice(-n).map((p, i) => Math.abs(p - base.slice(-n)[i]))); });
-  const ok = diffs.every(d => d < 0.3);
+  }
+  gaps.sort((a, b) => a - b);
+  const p95 = gaps[Math.floor(gaps.length * 0.95)], ok = p95 <= limit && flips <= limitFlips;
   if (!ok) bad++;
-  console.log(`${ok ? "✓" : "✗"} 換手機：AI 機率和原本手機最多差 ${phones.map(([n], i) => `${n} ${diffs[i].toFixed(2)}`).join("、")}（上限 0.30）`);
+  console.log(`${ok ? "✓" : "✗"} 換手機，${name}：60 條路線 × 廣角、長焦，AI 機率差 95% 在 ${p95.toFixed(2)} 內（上限 ${limit}）、最大 ${gaps[gaps.length - 1].toFixed(2)}；警示因此改變 ${flips}/${n}（上限 ${limitFlips}）`);
 }
 // 解除（v2.6）：走近到 1.8 m 停下不動 → 停下後 1 秒內要解除；走近途中要有警示
 {

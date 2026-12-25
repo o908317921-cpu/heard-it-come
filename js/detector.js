@@ -2,14 +2,15 @@
 import { C, classLabel } from "./config.js";
 import {
   classifyApproach, classifyGrowth, classifyProximity, collisionProbability, combinedRiskPct, computeIou,
-  depthDistanceM, distanceEstimates, effectiveOccupancy, estimatePersonDistanceCm, findDepthHazards, median,
+  depthDistanceM, distanceEstimates, dropStaleSpeed, effectiveOccupancy, expectedGrowth, estimatePersonDistanceCm, findDepthHazards, median,
   groundApproach, groundPoint, groundPointByHeight, groundPlaneDistanceM, groundReferenceDistanceM, lateralRate, lateralToSpeedPct, hitRadiusM, linearSlope, loomingDhDt, loomingRate, predictCollision,
-  exitingFrame, focalScale, regressionWindow, relativeVelocity, scaleInvariantLanding, trajectoryOnCourse, truncationSides,
+  exitingFrame, focalScale, regressionWindow, relativeVelocity, rideOn, rideOnZoom, scaleInvariantLanding, speedStale, speedTrusted, trajectoryOnCourse, truncationSides,
 } from "./analysis.js";
 import { maskElongation } from "./yolo.js";
 import { ByteTracker } from "./tracker.js";
 import { CameraMotionEstimator } from "./motion.js";
 import { HybridJudge } from "./hybrid.js";
+import { riskFromLevel } from "./alerts.js";
 import { SceneCues, findGroundSteps } from "./scene.js";
 
 // ============================================================
@@ -82,7 +83,7 @@ export function deduplicateDetections(dets, iouThreshold = C.DEDUP_IOU_THRESHOLD
     (Number(!b.predicted) - Number(!a.predicted)) || (b.realArea - a.realArea));
   const kept = [];
   for (const d of ordered) {
-    if (!kept.some(k => k.label === d.label && computeIou(d.box, k.box) > iouThreshold)) kept.push(d);
+    if (!kept.some(k => classLabel(k.rawLabel) === classLabel(d.rawLabel) && computeIou(d.box, k.box) > iouThreshold)) kept.push(d);
   }
   return kept;
 }
@@ -120,6 +121,8 @@ export class HazardDetector {
   reset() {
     if (this.hybrid) this.hybrid = new HybridJudge(this.hybrid.spec);   // 換畫面尺寸、重新開始：舊軌跡不能用
     this.trackedObjects = new Map();
+    this.lastZoom = -Infinity;
+    this.riders = new Map();          // 軌跡編號 → 最近有沒有壓在兩輪車上（riderLabel）
     this.recentStates = new Map();    // 剛被放掉的物體狀態（EXIT_HOLD_KEEPS_HISTORY）
     this.frameIndex = 0;
     this.lastDetectTs = null;
@@ -128,6 +131,8 @@ export class HazardDetector {
     this.cameraMotion = { vx: 0, vy: 0, offsetX: 0, offsetY: 0, source: "none", pathCenterX: null };
     this.staticHazards = [];
     this.staticState = new Map();
+    this.groundBlockedAt = -Infinity;
+    this.groundBlocked = false;
     this.lastDepthTs = null;
     this.depthBoxes = new Map();      // 送去算深度的時間 → 當時物體的位置
     this.brightness = 255;
@@ -175,6 +180,13 @@ export class HazardDetector {
     this.lastDetectMs = performance.now() - started;
     // 紅綠燈不是會撞上的東西：不進追蹤與碰撞判斷，只交給 SceneCues 看顏色
     this.signals = raw.filter(d => d.rawLabel === "traffic light" && d.score >= C.SIGNAL_MIN_CONF);
+    // v3.10：框高超過畫面六成的人已經在面前，第一次看到就算數，不等連續三次（慢的手機三次要 0.6 秒）
+    for (const d of raw) d.near = d.rawLabel === "person" && d.box[3] - d.box[1] >= 0.6 * h;
+    for (const d of raw) {
+      d.nearBike = d.rawLabel === "motorcycle" && d.score >= C.NEAR_BIKE_CONF
+        && d.box[3] >= C.NEAR_BIKE_FOOT * h && d.box[2] - d.box[0] >= C.NEAR_BIKE_WIDTH * w;
+      if (d.rawLabel === "motorcycle" && d.box[3] >= C.BIKE_INSTANT_FOOT * h && d.score >= (d.nearBike ? C.NEAR_BIKE_INSTANT_CONF : C.BIKE_INSTANT_CONF)) d.near = true;
+    }
     // 實驗三（消融）ABLATE_GMC：配對前不扣掉鏡頭轉動
     const tracked = this.tracker.update(raw.filter(d => d.rawLabel !== "traffic light"), now, C.ABLATE_GMC ? { vx: 0, vy: 0 } : this.cameraMotion);
 
@@ -182,7 +194,7 @@ export class HazardDetector {
     for (const { id: trackId, det } of tracked) {
       const rawLabel = det.rawLabel;
       // 新物體要達到該類別的信心門檻才開始追蹤；已在追蹤中的物體即使這一幀信心度較低也延續
-      if (!this.trackedObjects.has(trackId) && det.score < (C.CLASS_CONF_THRESHOLDS[rawLabel] ?? C.TRACK_NEW_CONF)) continue;
+      if (!this.trackedObjects.has(trackId) && !det.nearBike && det.score < (C.CLASS_CONF_THRESHOLDS[rawLabel] ?? C.TRACK_NEW_CONF)) continue;
       const [x1, y1, x2, y2] = det.box;
       const bw = Math.max(1, x2 - x1), bh = Math.max(1, y2 - y1), aspect = bw / bh;
       if (!this.trackedObjects.has(trackId)) {
@@ -191,11 +203,13 @@ export class HazardDetector {
         if (y2 < C.GROUND_MIN_FOOT_RATIO * h) continue;
       }
       // 用長寬比排除明顯不合理的分類（例如細長人形被誤判成機車）
+      // v3.6：被畫面左右邊切到時只看得到一部分，框本來就窄，不檢查下限；以前會把從旁邊開來的車整台丟掉
+      const sideCut = x1 <= 2 || x2 >= w - 3;
       if (rawLabel === "person" && aspect > 1.8) continue;
-      if (rawLabel === "motorcycle" && (aspect < 0.45 || aspect > 3.2)) continue;
-      if (rawLabel === "bicycle" && (aspect < 0.4 || aspect > 3.2)) continue;
-      if (rawLabel === "bus" && aspect < 0.8) continue;
-      if ((rawLabel === "car" || rawLabel === "truck") && aspect < 0.35) continue;
+      if (rawLabel === "motorcycle" && (aspect < 0.45 && !sideCut || aspect > 3.2)) continue;
+      if (rawLabel === "bicycle" && (aspect < 0.4 && !sideCut || aspect > 3.2)) continue;
+      // 公車正面寬 2.5、高 3.2 m，比例 0.78，側邊被畫面切到時更窄：v3.5 以前下限設 0.8，正面開來、停在旁邊的公車都會被丟掉
+      if ((rawLabel === "car" || rawLabel === "truck" || rawLabel === "bus") && aspect < 0.35 && !sideCut) continue;
 
       const mask = this.yolo.buildMask(det);
       if (!mask) continue;
@@ -204,10 +218,18 @@ export class HazardDetector {
       if (rawLabel === "motorcycle" && maskQuality < 0.18) continue;
       if (rawLabel === "person" && aspect > 1.5 && maskQuality < 0.22) continue;
       detections.push({
-        trackId, rawLabel, label: classLabel(rawLabel), box: det.box, realArea: mask.area, mask,
+        trackId, rawLabel, label: classLabel(det.name ?? rawLabel), box: det.box, realArea: mask.area, mask,
         blurScore, isBlurry: blurScore < C.BLUR_VAR_THRESHOLD, elongation: maskElongation(mask), maskQuality,
       });
     }
+
+    const bikes = raw.filter(d => (d.rawLabel === "motorcycle" || d.rawLabel === "bicycle") && d.score >= C.RIDER_BIKE_CONF);
+    for (const d of detections) if (d.rawLabel === "person") {
+      const name = this.riderLabel(d, bikes, now);
+      if (name !== classLabel("person")) d.label = name;      // 不是騎士就照投票出來的名字
+    } else this.keepRiderName(d, now);
+    await this.zoomRiders(canvas, detections, w, h, now);
+    for (const [id, r] of this.riders) if (now - r.time > C.RIDER_HOLD_SEC) this.riders.delete(id);
 
     const seen = new Set(detections.map(d => d.trackId));
     const held = new Set();
@@ -216,6 +238,51 @@ export class HazardDetector {
           && !(C.EXIT_SIDE_NO_HOLD && leftThroughSide(track, w))) held.add(trackId);
     }
     return detections.concat(this.predictDetections(w, h, now, held));
+  }
+
+  // 挑一個還不確定的人放大再看。正在危險的時候不看：警報不能為了改名字晚一格
+  async zoomRiders(canvas, detections, w, h, now) {
+    if (!C.RIDER_ZOOM || !this.yolo.look || this.lastDetectMs > C.RIDER_ZOOM_MAX_MS || now - this.lastZoom < C.RIDER_ZOOM_GAP_SEC) return;
+    for (const t of this.trackedObjects.values()) if (t.inCollisionZone && t.ttcSec <= C.TTC_DANGER_SEC) return;
+    const wait = d => this.riders.get(d.trackId)?.nextZoom ?? -Infinity;
+    const due = detections.filter(d => d.rawLabel === "person" && wait(d) <= now && d.box[3] - d.box[1] >= C.RIDER_ZOOM_MIN_H * h)
+      .sort((a, b) => wait(a) - wait(b) || (b.box[3] - b.box[1]) - (a.box[3] - a.box[1]));      // 沒看過的先看，再來是大的
+    if (!due.length) return;
+    const d = due[0], r = this.riders.get(d.trackId);
+    this.lastZoom = now;
+    const bikes = (await this.yolo.look(canvas, d.box, w, h)).filter(b => (b.rawLabel === "motorcycle" || b.rawLabel === "bicycle") && b.score >= C.RIDER_ZOOM_CONF);
+    const name = rideOnZoom(d.box, bikes);
+    r.zoom = [...(r.zoom ?? []), name].slice(-3);
+    const clear = rideOnZoom(d.box, bikes.filter(b => b.score >= C.RIDER_ZOOM_SURE));
+    const hits = r.zoom.filter(Boolean), sure = !!clear || hits.length >= C.RIDER_ZOOM_HITS;
+    r.misses = name ? 0 : (r.misses ?? 0) + 1;
+    r.nextZoom = now + (sure ? 2 * C.RIDER_ZOOM_RETRY_SEC : name ? 0 : C.RIDER_ZOOM_RETRY_SEC * 2 ** (r.misses - 1));
+    if (!sure || !name) return;
+    r.name = hits.filter(z => z === "bicycle").length * 2 > hits.length ? "bicycle" : "motorcycle";
+    r.until = now + C.RIDER_HOLD_SEC;
+    d.label = classLabel(r.name);
+  }
+
+  // 騎在車上的人改叫那台車的名稱；看得不夠久就照舊叫行人
+  riderLabel(det, bikes, now) {
+    const r = this.riders.get(det.trackId) ?? { seen: [], name: null, until: -Infinity };
+    this.riders.set(det.trackId, r);
+    r.time = now;
+    r.seen.push([now, rideOn(det.box, bikes)]);
+    while (now - r.seen[0][0] > C.RIDER_WINDOW_SEC) r.seen.shift();
+    const on = r.seen.filter(s => s[1]);
+    if (on.length >= C.RIDER_MIN_HITS && on.length >= C.RIDER_MIN_SHARE * r.seen.length) {
+      const bicycles = on.filter(s => s[1] === "bicycle").length;
+      r.name = bicycles * 2 > on.length ? "bicycle" : "motorcycle";
+      r.until = now + C.RIDER_HOLD_SEC;
+    }
+    return classLabel(now <= r.until ? r.name : "person");
+  }
+
+  // 已經認出是騎士的人，這一格 YOLO 改看成車子本身：投票的名字還是「行人」，會閃一下，所以沿用騎士的名字
+  keepRiderName(det, now) {
+    const r = this.riders.get(det.trackId);
+    if (r && now <= r.until && det.label === classLabel("person")) det.label = classLabel(r.name);
   }
 
   // ------------------------------------------------------------
@@ -232,7 +299,7 @@ export class HazardDetector {
     const found = findDepthHazards(disp, pathCenterX * sx, C.COLLISION_ZONE_RATIO, exclude);
     let flat = false;
     // 地面高低差：前方已經有障礙物（牆、柱子）時不判斷，那時地面的直線本來就會斷掉
-    if (C.STEP_ENABLED && this.tiltOk && !found.some(item => item.kind === "obstacle")) {
+    if (C.STEP_ENABLED && this.tiltOk && !this.groundBlocked && !found.some(item => item.kind === "obstacle")) {
       const sides = {};
       const step = findGroundSteps(disp, pathCenterX * sx, exclude, C.COLLISION_ZONE_RATIO, sides);
       // 平地：每一條都看得到地面，而且沒有任何一條有高低差的跡象
@@ -266,6 +333,10 @@ export class HazardDetector {
   }
 
   updateStatic(detections, now, pathCenterX, disp, depthFresh, w, h) {
+    // 機車、汽車擋在腳前：看不到地面，車身邊緣會被當成台階（12-22 實拍）。太近時辨識常斷一兩秒，所以記住一下。只看車，前面有人時仍要報樓梯
+    if (detections.some(d => ["motorcycle", "bicycle", "car", "bus", "truck"].includes(d.rawLabel) && d.box[3] >= h * C.STEP_BLOCK_BOTTOM_RATIO
+        && d.box[0] < pathCenterX + w * C.COLLISION_ZONE_RATIO / 2 && d.box[2] > pathCenterX - w * C.COLLISION_ZONE_RATIO / 2)) this.groundBlockedAt = now;
+    this.groundBlocked = now - this.groundBlockedAt < C.STEP_BLOCK_SEC;
     if (disp && depthFresh) {
       this.confirmStatic(this.depthHazards(disp, detections, pathCenterX, w, h), now);
       if (this.groundFlat) this.groundFlatAt = now; else this.groundFlatAt = -Infinity;
@@ -364,8 +435,10 @@ export class HazardDetector {
       // 框的大小跟上一次差太多（高或寬）：多半是這一幀框錯了，面積、距離分級也不能照這一幀算
       const lastSample = prev && !isPredicted ? prev.trajHistory[prev.trajHistory.length - 1] : null;
       const allowed = C.SCALE_JUMP_PER_SEC * (lastSample ? now - lastSample[0] : 0);
-      const jumped = !!lastSample && (Math.abs(Math.log(height / Math.max(1, lastSample[3]))) > C.SCALE_JUMP_BASE + allowed
-        || Math.abs(Math.log((x2 - x1) / Math.max(1, lastSample[4]))) > C.WIDTH_JUMP_BASE + allowed);
+      // 本來就在快速靠近的，下一格應該變大這麼多（只放寬變大的方向）
+      const grows = lastSample ? expectedGrowth(prev.ttcSec + prev.time - lastSample[0], now - lastSample[0]) : 0;
+      const tooFar = (size, last, base) => { const r = Math.log(size / Math.max(1, last)); return r > base + allowed + grows || r < -base - allowed; };
+      const jumped = !!lastSample && (tooFar(height, lastSample[3], C.SCALE_JUMP_BASE) || tooFar(x2 - x1, lastSample[4], C.WIDTH_JUMP_BASE));
 
       if (!prev) {
         smoothSpeed = 0;
@@ -380,7 +453,9 @@ export class HazardDetector {
         // 遮罩穩定度守門：面積相對上一次「穩定值」暴增/暴縮，且沒有動態模糊佐證時，
         // 視為分割雜訊（例如頭髮邊界抖動），沿用上一次穩定的遮罩形狀與面積。
         const areaRatio = det.realArea / Math.max(1, prev.stableArea);
-        const abruptJump = areaRatio > 1 + C.MASK_STABILITY_JUMP_RATIO || areaRatio < 1 - C.MASK_STABILITY_JUMP_RATIO;
+        // 兩格隔越久、本來就越靠近，面積能變的量越大（面積＝長度平方，所以乘 2）。只用固定的 1.5 倍時，每秒 2 格的手機會把正常走近的人當成框錯
+        const abruptJump = areaRatio > Math.max(1 + C.MASK_STABILITY_JUMP_RATIO, Math.exp(2 * (C.SCALE_JUMP_BASE + allowed + grows)))
+          || areaRatio < Math.min(1 - C.MASK_STABILITY_JUMP_RATIO, Math.exp(-2 * (C.SCALE_JUMP_BASE + allowed)));
         let trust = maskReliable && !(abruptJump && !motionBlurConfirmed) && !jumped;
         maskRejects = prev.maskRejects;
         if (!isPredicted) {
@@ -423,17 +498,18 @@ export class HazardDetector {
         skipSample = jumped && trajHistory.length > 0;
         const sidesNow = truncationSides(det.box, w, h);
         // 只被左或右邊切到：用沒被切的那一邊推回中心（第 10 欄，給與尺度無關的落點用）
-        let cutCenter = null, headOut = false;
+        let cutCenter = null, headOut = false, cutHalf = null;
         if (sidesNow.has("left") !== sidesNow.has("right")) {
           const full = trajHistory.filter(p => !p[6] && !p[7] && !p[8]);
           const aspect = full.length ? median(full.map(p => p[4] / p[3])) : C.SI_DEFAULT_ASPECT;
           cutCenter = (sidesNow.has("left") ? x2 - aspect * height / 2 : x1 + aspect * height / 2) - motion.offsetX;
           // 第 11 欄：頭在身體寬度的正中間，看得到的寬度不到全身一半＝頭還在畫面外，框上緣是肩膀（給 LOOMING_ENTRY_TRIM 用）
           headOut = x2 - x1 < aspect * height / 2;
+          cutHalf = aspect * height / 2;
         }
         if (!skipSample) trajHistory = trajHistory.concat([[now, footX - motion.offsetX, footY - motion.offsetY, height, x2 - x1,
                                            h / 2 + motion.offsetY - y1, sidesNow.has("left") || sidesNow.has("right"),
-                                           sidesNow.has("bottom"), sidesNow.has("top"), cutCenter, headOut]])
+                                           sidesNow.has("bottom"), sidesNow.has("top"), cutCenter, headOut, cutHalf]])
           .slice(-C.TRAJECTORY_HISTORY_LEN);
       }
       const win = regressionWindow(trajHistory, now);
@@ -529,7 +605,8 @@ export class HazardDetector {
       // 腳底向量判定會撞上之後，人走近到腳出了畫面就量不到落地點了，但他還在走過來：照最後的 TTC 繼續倒數。
       // 這時框高那邊算得出 TTC、卻因為畫面上的位置沒動而認為不會撞上，不能讓它把警報取消
       // 框明顯在變小就是對方停下來或走開了，不再倒數
-      const shrinking = dhDt <= -Math.max(C.MIN_DH_DT_FOR_TTC * focalScale(), C.RECEDING_MIN_RATE * height);
+      // 腳在畫面外時 dhDt 只看頭的高低，鏡頭往上抬也會變負：整個框還在變大就不是遠離（149 號：人跨到正前方卻晚 0.6 秒才響）
+      const shrinking = dhDt <= -Math.max(C.MIN_DH_DT_FOR_TTC * focalScale(), C.RECEDING_MIN_RATE * height) && smoothSpeed <= 0;
       const groundHold = ttcSource !== "ground" && prev && prev.ttcSource === "ground" && sidesForTtc.has("bottom")
         && !shrinking && now - prev.ttcMeasuredAt <= C.TTC_CLIPPED_HOLD_SEC;
       // GROUND_HOLD_KEEPS_SHORTER：框高說「會撞上但比較晚」也不能取代倒數（實拍 IMG_4571 7.70 秒：0.78 → 2.84，「停」掉回「注意」）
@@ -542,9 +619,11 @@ export class HazardDetector {
       const onlyBottom = sidesForTtc.size === 1 && sidesForTtc.has("bottom");
       const scaleSamples = !sidesForTtc.size ? win.filter(p => !p[6] && !p[7] && !p[8]).map(p => [p[0], p[3]])
         : onlyBottom ? win.filter(p => !p[6] && !p[8] && p[5] >= C.TOP_SCALE_MIN_PX * focalScale()).map(p => [p[0], p[5]]) : [];
-      const contradicted = C.TTC_HOLD_RELEASE_ON_CONTRADICTION && !isPredicted && !occludedByFront
-        && scaleSamples.length >= C.TRAJECTORY_MIN_FRAMES
-        && loomingRate(scaleSamples.map(p => p[0]), scaleSamples.map(p => p[1])) < C.TTC_HOLD_CONTRADICT_RATIO / Math.max(countdown, 0.1);
+      // 只被左右切到時上下都看得到：框高明顯在縮小就是在遠離（131 號 166.7 秒：救護車開過去越來越遠，還照最初的估計倒數到「停」）
+      const sideOnly = sidesForTtc.size > 0 && !sidesForTtc.has("top") && !sidesForTtc.has("bottom");
+      const contradicted = C.TTC_HOLD_RELEASE_ON_CONTRADICTION && !isPredicted && !occludedByFront && (sideOnly && shrinking
+        || scaleSamples.length >= C.TRAJECTORY_MIN_FRAMES
+        && loomingRate(scaleSamples.map(p => p[0]), scaleSamples.map(p => p[1])) < C.TTC_HOLD_CONTRADICT_RATIO / Math.max(countdown, 0.1));
       // 腳底向量的倒數也要看「頭頂停了沒」：走到面前停下的人腳已出畫面，原本照樣倒數到 TTC 0（12-04 實機截圖）
       const stoppedInFront = C.GROUND_HOLD_STOP_RATE > 0 && groundHold && !isPredicted && !occludedByFront
         && scaleSamples.length >= C.TRAJECTORY_MIN_FRAMES
@@ -615,6 +694,9 @@ export class HazardDetector {
       const levelRatio = effectiveOccupancy(occupancyRatio, fusedM, occluded, truncated, proximityScale);
       const ttcWarningSec = C.TTC_DANGER_SEC * C.TTC_WARNING_MULTIPLIER;
 
+      // 框錯的那一格（只框到半個人、兩人框成一個）公尺數也沿用上一格，和距離分級一致；連續三格都這樣就相信新的
+      const shownM = skipSample && Number.isFinite(prev?.shownM) ? prev.shownM : fusedM;
+
       // TTC 狀態機：預測碰撞時間已降至危險門檻內、且會進入使用者行走路徑才算危險
       const formulaHit = Number.isFinite(ttc) && ttc <= C.TTC_DANGER_SEC && inCollisionZone;
       const warningRaw = (Number.isFinite(ttc) && ttc <= ttcWarningSec && inCollisionZone)
@@ -641,10 +723,19 @@ export class HazardDetector {
           && height >= C.TRUNCATED_NEAR_MIN_HEIGHT * focalScale() * h) proximityLevel = "ORANGE";
       if (jumped && prev) proximityLevel = prev.proximityLevel;   // 框錯的那一幀不改距離分級
       const speedLevel = classifyGrowth(speedPctS, prev ? prev.speedLevel : null);
+      const trusted = speedTrusted(ground);
+      const speedAt = trusted ? now : prev?.speedAt ?? -Infinity;
+      const holdSpeed = now - speedAt <= C.SPEED_HOLD_SEC && !speedStale(ground, prev?.speedMs);
+      const speedMs = trusted ? Math.hypot(ground.vx, ground.vz) : holdSpeed ? prev?.speedMs ?? null : null;
+      // 往哪走和速度是同一次量到的，一起留、一起換
+      const heading = trusted ? Math.abs(ground.vx) > Math.abs(ground.vz) ? "cross" : ground.vz > 0 ? "away" : "near" : speedMs == null ? null : prev.heading;
       // 以預測軌跡為主：沿軌跡外推後不在行走路徑上、或正在遠離的物體，距離與速度風險打折
       const receding = shrinking;   // 同一條規則：框明顯在變小 = 對方停下或走開
       // 錯身而過的人也不算在路徑上：兩個人對向走，面積本來就變得很快，不能因此念「很快」
-      const onCourse = !receding && (inCollisionZone || (!passingBy && trajectoryOnCourse(footX, x2 - x1, w, relativeVx, ttc,
+      // 身體已經蓋住正中間、很近、還在變近：現在就擋在面前，不管橫移速度推算他幾秒後會離開（149 號：從側前方走到 1 公尺內都沒響）
+      const mid = pathCenterX ?? w / 2, edge = w * 0.05;
+      const blocking = proximityLevel === "RED" && approachState === "approaching" && !isPredicted && x1 < mid - edge && x2 > mid + edge;
+      const onCourse = !receding && (inCollisionZone || blocking || (!passingBy && trajectoryOnCourse(footX, x2 - x1, w, relativeVx, ttc,
         C.COLLISION_ZONE_RATIO, C.COURSE_HORIZON_SEC, pathCenterX)));
       probability = combinedRiskPct(probability, levelRatio, proximityLevel, speedPctS, speedLevel, proximityScale, onCourse);
 
@@ -653,7 +744,7 @@ export class HazardDetector {
         growthRefArea, growthRefTime, debounceCnt, state, time: now, lastSeen, stableArea, stableMask,
         trajHistory, distanceSpeedCmS, mask: displayMask, vx, vy, blurScore: det.blurScore,
         isBlurry: det.isBlurry, elongation: det.elongation, maskQuality: det.maskQuality,
-        ttcSec: heldTtc, ttcHoldCount: holdCount, ttcTime: now, ttcMeasuredAt, proximityLevel, speedLevel, depthM, depthTime,
+        ttcSec: heldTtc, ttcHoldCount: holdCount, ttcTime: now, ttcMeasuredAt, proximityLevel, speedLevel, speedMs, speedAt, heading, depthM, depthTime, shownM,
         inCollisionZone, maskRejects, groundHits, groundSince, ttcSource, zoneHits, zoneSince, zoneConfirmed, groundCourse, jumpCount, siHit: siLanding ? siLanding.hit : (prev?.siHit ?? false), firstSeen: prev ? prev.firstSeen : now,
       });
 
@@ -661,12 +752,12 @@ export class HazardDetector {
         trackId, label: det.label, rawLabel: det.rawLabel, box: det.box, mask: displayMask, state,
         smoothSpeed, occupancyRatio, blurScore: det.blurScore, elongation: det.elongation, motionBlurConfirmed,
         maskReliable, horizontalPosition: horizontalPosition(det.box, w), growthPctS, lateralRate: latRate,
-        speedPctS, speedSource, speedLevel, ttcSec: heldTtc, predictedPoint, inCollisionZone: zoneConfirmed, onCourse,
+        speedPctS, speedSource, speedLevel, speedMs, heading, ttcSec: heldTtc, predictedPoint, inCollisionZone: zoneConfirmed, onCourse,
         collisionProbability: probability, predictedOffsetPx: predictedPoint[0] - pathCenterX,
         vx, vy, relativeVx, relativeVy, distanceCm: fusedM * 100, distanceSpeedCmS, approachState, proximityLevel,
         badSample: skipSample || hidden, trackRestarted,      // 給混合系統：這一幀的框不可信／追蹤換了人
-        isPredicted, ageSec: now - (prev ? prev.firstSeen : now), distanceM: fusedM, distanceAgrees, occluded, truncated: [...truncated].sort(),
-        ttcSource, groundVector: ground && { x: ground.x, z: ground.z, vx: ground.vx, vz: ground.vz, missM: ground.missM },
+        isPredicted, ageSec: now - (prev ? prev.firstSeen : now), distanceM: shownM, depthM, distanceAgrees, occluded, truncated: [...truncated].sort(),
+        ttcSource, groundVector: ground && { x: ground.x, z: ground.z, vx: ground.vx, vz: ground.vz, speedSe: ground.speedSe, trusted, missM: ground.missM },
       });
     }
 
@@ -683,7 +774,16 @@ export class HazardDetector {
       crosswalk: C.CROSSWALK_ENABLED && !this.staticState.has("level") && now - this.groundFlatAt <= C.DEPTH_MAX_AGE_SEC, w, h, pathCenterX: pathCenterX ?? w / 2, now,
     });
     // Heard It Come：「會不會撞」改由混合系統決定（行人、車輛）；俯仰角由 app.js 每幀設定，用來定地平線
+    const focal = this.measuredFocal = this.motionEstimator.focal?.estimate() ?? null;      // ?.：訊號弱時可能拿到快取裡舊版的 motion.js，量焦距沒有就算了，不能讓偵測停掉
+    // 晃動補償（陀螺儀角度 × 焦距）和距離門檻也要一起換：只換碰撞判斷的話，手一晃照樣補錯，模擬裡完全沒有改善。
+    // 差 5% 以上才換，不然每幀都在微調
+    if (C.AUTO_FOCAL && focal && Math.abs(focal / C.CAMERA_FOCAL_LENGTH_PX - 1) > 0.05) C.CAMERA_FOCAL_LENGTH_PX = focal;
+    this.hybrid?.setFocal(C.CAMERA_FOCAL_LENGTH_PX);       // 每次都對齊：settings.json 改了焦距、或辨識當掉重載後，混合判斷原本會停在模型檔的預設值
     if (this.hybrid) this.hybrid.apply(results, now, w, h, C.CAMERA_HEIGHT_CM / 100, this.pitchDeg ?? null, motion);
+    for (const r of results) {
+      r.collisionProbability = riskFromLevel(r);
+      dropStaleSpeed(r, this.trackedObjects.get(r.trackId));
+    }
     return results;
   }
 }

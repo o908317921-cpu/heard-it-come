@@ -318,6 +318,15 @@ export class SceneCues {
     this.ped = { frame: 0, lights: [] };   // 行人號誌掃描每 PED_EVERY_N_FRAMES 幀做一次，中間幀沿用上次結果
   }
 
+  // 句子被警報擋掉、沒有真的念出來：當作沒說過，警報停了而且還看得到時再念。否則燈轉紅時剛好在響，使用者會一直以為還是綠燈
+  unsaid(cues) {
+    for (const { kind } of cues) {
+      if (kind === "signal") this.light.said = null;
+      else if (kind === "greenLost") this.light.said ??= "ped_green";
+      else { this.cross.saidAt = -Infinity; this.cross.on = false; }
+    }
+  }
+
   // signals：[{box, score}]（traffic light）；crosswalk：要不要判斷斑馬線
   // （前方有地面高低差時不判斷：實測裡樓梯的踏面看起來就像白色橫條）。回傳要念的句子
   update({ signals = [], rgba = null, crosswalk = false, w, h, pathCenterX, now }) {
@@ -347,10 +356,14 @@ export class SceneCues {
     if (color && count >= C.SIGNAL_CONFIRM_HITS) {
       L.lastSeen = now;
       // 燈號變了（紅轉綠）馬上說；同一個燈號隔一陣子才再提醒一次
-      if (color !== L.said || now - L.saidAt >= C.SIGNAL_REPEAT_SEC) {
+      // 最新一格也要是這個顏色：燈剛轉紅時，前幾格的綠燈票還是多數，不能念「綠燈」
+      if (L.votes.at(-1) === color && (color !== L.said || now - L.saidAt >= C.SIGNAL_REPEAT_SEC)) {
         out.push({ kind: "signal", text: C.SIGNAL_TEXT[color] });
         L.said = color; L.saidAt = now;
       }
+    } else if (L.said === "ped_green" && now - L.lastSeen >= C.PED_GREEN_LOST_SEC && !tally.ped_green) {
+      out.push({ kind: "greenLost", text: C.PED_GREEN_LOST_TEXT });
+      L.said = null;
     } else if (now - L.lastSeen > C.SIGNAL_FORGET_SEC) {
       L.said = null;              // 很久沒看到燈：下一個路口第一次看到時要說
     }

@@ -20,7 +20,8 @@ const log = line => { out.textContent += line + "\n"; };
 const params = new URLSearchParams(location.search);
 // ?report=1：把結果回傳給測試伺服器（自動化測試用）
 const report = () => params.has("report") && fetch("/__log", { method: "POST", body: out.textContent }).catch(() => {});
-run(log, params.has("model")).then(failed => { document.title = failed ? `FAILED ${failed}` : "ALL PASSED"; report(); },
+// ?part=0/3：分三份，三個分頁同時跑
+run(log, params.has("model"), params.get("part")?.split("/").map(Number)).then(failed => { document.title = failed ? `FAILED ${failed}` : "ALL PASSED"; report(); },
   e => { log("ERROR " + (e.stack || e)); report(); });
 </script>
 </body>

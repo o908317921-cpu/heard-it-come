@@ -89,8 +89,17 @@ body.logging .controls .mark{display:block}
 .side{display:grid;gap:var(--gap)}
 #stage{position:relative;width:100%;margin:0 auto;border-radius:var(--radius);overflow:hidden;
   background:#000;border:1px solid var(--line);aspect-ratio:4/3;max-height:58vh}
-#stage video,#stage canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:fill}
-#banner{border-radius:var(--radius);padding:14px 16px;text-align:center;font-size:1.35rem;font-weight:700;
+#stage video,#stage canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+/* 載入中用進度條代替警報字條 */
+#loading{border:1px solid var(--line);border-radius:var(--radius);background:var(--surface);padding:12px 16px}
+#loading[hidden]{display:none}
+#loading:not([hidden])+#banner.idle{display:none}   /* 鏡頭中斷等警告仍要看得到 */
+#loadStep{font-weight:600}
+#loadBar{display:block;width:100%;height:16px;margin-top:10px;appearance:none;-webkit-appearance:none;border:0;border-radius:8px;overflow:hidden;background:var(--line)}
+#loadBar::-webkit-progress-bar{background:var(--line)}
+#loadBar::-webkit-progress-value{background:var(--primary);border-radius:8px}
+#loadBar::-moz-progress-bar{background:var(--primary)}
+#banner{word-break:keep-all;overflow-wrap:anywhere;border-radius:var(--radius);padding:14px 16px;text-align:center;font-size:1.35rem;font-weight:700;
   letter-spacing:.04em;text-wrap:balance;background:rgba(60,200,80,.1);color:#8BE39A;border:1px solid rgba(60,200,80,.35);
   transition:background-color .2s,color .2s,border-color .2s;font-variant-emoji:text}
 #banner.red{background:var(--red);color:#fff;border-color:var(--red);animation:pulse 1s ease-in-out infinite}
@@ -100,7 +109,7 @@ body.logging .controls .mark{display:block}
 #banner.lost{color:#FFB4A8;background:rgba(229,57,53,.12);border-color:var(--red);box-shadow:inset 0 0 0 1px var(--red)}
 @keyframes pulse{50%{filter:brightness(1.15)}}
 /* 三個儀表合成一張卡、以細線分隔：手機直拿時才能全部露在下方按鈕上方 */
-.gauges{display:grid;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:0 14px}
+.gauges{word-break:keep-all;overflow-wrap:anywhere;display:grid;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:0 14px}
 .gauge{padding:8px 0}
 .gauge+.gauge{border-top:1px solid var(--line)}
 .gauge .head{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
@@ -120,13 +129,15 @@ body.logging .controls .mark{display:block}
   body.logging #stage{--chrome:410px}
   .layout:has(#notice:not(:empty)) #stage{--chrome:378px}
   body.logging .layout:has(#notice:not(:empty)) #stage{--chrome:454px}
+}
+@media (orientation:portrait),(max-height:500px){      /* 橫拿手機時也三欄並排，不然「最近距離」被按鈕蓋住 */
   .gauges{grid-template-columns:repeat(3,minmax(0,1fr));padding:0}
   .gauge{padding:10px 12px;min-width:0}
   .gauge+.gauge{border-top:0;border-left:1px solid var(--line)}
   .gauge .head{flex-direction:column;align-items:flex-start;gap:2px}
   .gauge .title{font-size:.75rem;line-height:1.3;white-space:nowrap}
   .gauge .title .hint{display:none}
-  .detail{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:.72rem}
+  .detail{min-height:2.8em;font-size:.72rem}      /* 固定留兩行：長的字換行不切掉，下面也不會上下跳 */
 }
 /* 沒有訊息時不佔位置；元素仍留在畫面上（高度 0），讀螢幕的 live region 才能照常念出之後的訊息 */
 #notice:empty{position:absolute;min-height:0}
@@ -173,7 +184,7 @@ body.logging .controls .mark{display:block}
     </div>
     <p class="lead">把手機後鏡頭對準前方，系統會即時辨識行人與車輛，判斷距離、速度與碰撞時間，用<b>語音</b>和<b>警示音</b>提醒你。</p>
     <ul class="features">
-      <li><div><b>只在可能撞上時提醒</b>從旁邊經過的人車不會吵你。警示分三級：「注意」代表約 3 秒內可能撞上，「危險」代表約 2 秒，「停」代表快撞上了，請立刻停下。</div></li>
+      <li><div><b>可能撞上或靠得很近時才提醒</b>從旁邊經過的人車大多不會響，貼近身邊時還是會提醒。警示分三級：「注意」代表約 3 秒內可能撞上，「危險」代表約 2 秒，「停」代表快撞上了，請立刻停下。</div></li>
       <li><div><b>速度與橫越偵測</b>朝你衝來或從面前快速橫越的機車、行人都會提醒。</div></li>
       <li id="featureOverhead"><div><b>頭部高度障礙與地面高低差（輔助）</b>低垂的樹枝、招牌、柱子等頭部高度障礙物，以及前方地面的高低差（台階、路緣）也會提醒（只能抓到明顯的，坑洞看不到）。</div></li>
       <li><div><b>紅綠燈與斑馬線（輔助）</b>前方看到紅燈、綠燈或斑馬線時說一聲。只說明看到什麼，不判斷能不能過馬路：分不出是行人號誌還是車輛號誌，請依自己的判斷與周圍聲音決定。</div></li>
@@ -188,7 +199,7 @@ body.logging .controls .mark{display:block}
 <main id="app" aria-label="偵測畫面">
   <div class="topbar">
     <span id="conn" class="pill wait"><i></i><span>準備中</span></span>
-    <span id="stats" class="num" aria-hidden="true">--</span>
+    <span id="stats" class="num" aria-hidden="true" hidden>--</span>   <!-- 每秒幾次等技術數字：在背景照算，網址加 ?debug 才顯示 -->
   </div>
   <div class="controls">
     <button id="voiceBtn" type="button" aria-pressed="true">🔊 聲音 開</button>
@@ -200,6 +211,10 @@ body.logging .controls .mark{display:block}
   <div class="layout">
     <div id="stage" aria-hidden="true"><video id="video" playsinline muted autoplay></video><canvas id="overlay" aria-hidden="true"></canvas></div>
     <div class="side">
+      <div id="loading" hidden>
+        <div id="loadStep"></div>
+        <progress id="loadBar" max="100" aria-labelledby="loadStep"></progress>
+      </div>
       <div id="banner" class="idle" role="button" tabindex="0" aria-label="目前狀況：點兩下念出前方有什麼" aria-live="off" aria-atomic="true">準備中</div>
       <p id="notice" role="status"></p>
       <div class="gauges" aria-hidden="true">
@@ -207,8 +222,8 @@ body.logging .controls .mark{display:block}
           <div class="bar" id="speedBar"><div class="fill"></div></div><div class="detail" id="speedDetail">尚無偵測物體</div></div>
         <div class="gauge"><div class="head"><span class="title">碰撞風險</span><b id="probValue" class="value num">--</b></div>
           <div class="bar" id="probBar"><div class="fill"></div></div><div class="detail" id="probDetail">尚無碰撞風險</div></div>
-        <div class="gauge"><div class="head"><span class="title">行人距離<span class="hint">（越滿越近）</span></span><b id="distValue" class="value">--</b></div>
-          <div class="bar" id="distBar"><div class="fill"></div></div><div class="detail" id="distDetail">尚未偵測到行人</div></div>
+        <div class="gauge"><div class="head"><span class="title">最近距離<span class="hint">（越滿越近）</span></span><b id="distValue" class="value">--</b></div>
+          <div class="bar" id="distBar"><div class="fill"></div></div><div class="detail" id="distDetail">尚無偵測物體</div></div>
       </div>
     </div>
   </div>
@@ -225,6 +240,7 @@ body.logging .controls .mark{display:block}
     if (/[?&]nodebug\b/.test(q)) localStorage.removeItem("blindnav-debug");
     on = localStorage.getItem("blindnav-debug") === "1";
   } catch (e) { on = /[?&]debug\b/.test(q); }
+  document.getElementById("stats").hidden = !on;
   var off = !on || !/^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.)/.test(host), sent = 0;
   window.blindnavLog = function (type, data) {
     if (off || sent > 2000) return;
@@ -269,11 +285,33 @@ if (navigator.serviceWorker) {
 function blindnavLoadFailed() {
   var tries = 0;
   try { tries = Number(sessionStorage.getItem("blindnav-load-retry") || 0); sessionStorage.setItem("blindnav-load-retry", String(tries + 1)); } catch (e) { tries = 99; }
-  if (tries < 4) { setTimeout(function () { location.reload(); }, 1000 + tries * 1000); return; }
+  if (tries < 4) { setTimeout(function () { location.reload(); }, 2000 * Math.pow(2, tries)); return; }
   document.getElementById("startError").textContent = "網頁載入失敗，請確認網路後重新整理。";
   window.blindnavLog("loadfail", "module script failed, tries=" + tries);
 }
+// 程式還沒載完就按開始：以前完全沒反應，看不到畫面的人會以為壞了。先回一句，載好再請他按一次（iPhone 要在按下的當下才准出聲，不能替他開始）
+document.getElementById("startBtn").addEventListener("click", function () {
+  var btn = this, box = document.getElementById("startError");
+  if (btn.onclick || btn.blindnavWait) return;
+  var tell = function (text) {
+    box.textContent = text;
+    try { var u = new SpeechSynthesisUtterance(text); u.lang = "zh-TW"; speechSynthesis.speak(u); } catch (e) { /* 沒有語音功能 */ }
+  };
+  tell("網頁還在載入，請稍候。");
+  btn.blindnavWait = setInterval(function () {
+    if (!btn.onclick) return;
+    clearInterval(btn.blindnavWait);
+    tell("載入好了，請再按一次開始。");
+  }, 200);
+});
+// 剛改版又訊號弱時，會拿到新檔案配快取裡的舊檔案：下載都成功、但版本對不起來，上面的 onerror 不會觸發。
+// app.js 還沒跑完（開始鈕還沒接上）就出錯，也一樣重試；背景會把新檔案補齊，重新整理就好了
+window.addEventListener("error", function () {
+  if (!document.getElementById("startBtn").onclick) blindnavLoadFailed();
+});
 </script>
-<script type="module" src="js/app.js" onerror="blindnavLoadFailed()"></script>
+<!-- 每個程式檔的網址都帶版本號：改版後訊號弱時，新程式不會配到手機裡存的舊檔（12-25 模擬更新，12 組有 8 組打不開）。改版時和 sw.js 的 VERSION 一起加一 -->
+<script type="importmap">{"imports":{"./js/alerts.js":"./js/alerts.js?v=18","./js/analysis.js":"./js/analysis.js?v=18","./js/app.js":"./js/app.js?v=18","./js/audio.js":"./js/audio.js?v=18","./js/canvas.js":"./js/canvas.js?v=18","./js/config.js":"./js/config.js?v=18","./js/depth.js":"./js/depth.js?v=18","./js/depth-worker.js":"./js/depth-worker.js?v=18","./js/detector.js":"./js/detector.js?v=18","./js/motion.js":"./js/motion.js?v=18","./js/ort.js":"./js/ort.js?v=18","./js/overlay.js":"./js/overlay.js?v=18","./js/qr.js":"./js/qr.js?v=18","./js/tracker.js":"./js/tracker.js?v=18","./js/yolo.js":"./js/yolo.js?v=18","./js/scene.js":"./js/scene.js?v=18","./js/fieldlog.js":"./js/fieldlog.js?v=18","./js/hybrid.js":"./js/hybrid.js?v=18"}}</script>
+<script type="module" src="./js/app.js?v=18" onerror="blindnavLoadFailed()"></script>
 </body>
 </html>

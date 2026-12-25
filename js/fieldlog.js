@@ -51,9 +51,9 @@ export class FieldLog {
   }
 
   // 實驗四（運算成本）：每隔一段時間記一次效能，安靜沒有警報的時候也有數據；順便記鏡頭俯仰角（離線估地平線用）
-  perf({ fps, ms, yolo, depth, pitch = null }) {
+  perf({ fps, ms, yolo, depth, pitch = null, focal = null }) {
     if (!this.session) return null;
-    return this.push({ type: "perf", fps: fixed(fps), ms: fixed(ms, 0), engine: yolo, depth: depth ? "開" : "關", pitch: fixed(pitch) });
+    return this.push({ type: "perf", fps: fixed(fps), ms: fixed(ms, 0), engine: yolo, depth: depth ? "開" : "關", pitch: fixed(pitch), focal: fixed(focal, 0) });
   }
 
   // which："false"（剛才那句是誤報）或 "miss"（剛才有危險但沒有警報）；回傳要念的確認句
@@ -95,7 +95,7 @@ export class FieldLog {
 
   csv() {
     const head = ["時間", "場次", "類型", "警報種類", "內容", "物體", "方向", "TTC秒", "距離公尺", "已追蹤秒", "FPS", "標記", "每幀毫秒", "辨識引擎", "深度模型", "鏡頭俯仰度",
-                  "AI碰撞機率", "觸發關卡", "判斷方式"];
+                  "AI碰撞機率", "觸發關卡", "判斷方式", "量到的焦距"];
     const type = { start: "開始", stop: "停止", alert: "警報", miss: "漏報", perf: "效能" };
     const cell = v => {
       const s = v == null ? "" : String(v);
@@ -106,7 +106,7 @@ export class FieldLog {
       return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
     };
     const rows = this.events.map(e => [time(e.t), e.s, type[e.type] || e.type, e.kind, e.text, e.obj, e.dir,
-      e.ttc, e.dist, e.age, e.fps, e.flag === "false" ? "誤報" : "", e.ms, e.engine, e.depth, e.pitch, e.ai, e.gate, e.mode]);
+      e.ttc, e.dist, e.age, e.fps, e.flag === "false" ? "誤報" : "", e.ms, e.engine, e.depth, e.pitch, e.ai, e.gate, e.mode, e.focal]);
     return "\uFEFF" + [head, ...rows].map(r => r.map(cell).join(",")).join("\r\n");   // BOM：Excel 才認得中文
   }
 

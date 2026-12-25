@@ -14,16 +14,25 @@ import { HazardDetector } from "../js/detector.js";
 // 左右看得到的範圍變成半邊 37°（直拿只有約 29°），「佔畫面高度幾成」的門檻代表的距離也不同。
 // 鏡頭就是設定裡的焦距（已用實拍校正）。每次 runOnce 重讀，回歸測試才能換回舊的鏡頭和畫面
 // headOutShoulder：人的中心（頭）跑出畫面左右邊時，框的上緣是肩膀不是頭頂（實拍 IMG_4571 的灰帽T，11-29 加入）
-export const FRAME = { w: 480, h: 640, headOutShoulder: true, hybrid: null };   // hybrid：models/hybrid-model.json 的內容；null＝純數學
+export const FRAME = { w: 480, h: 640, headOutShoulder: true, hybrid: null, camH: null, pitch: 0, yaw: 0, lens: 1, size: 1, measured: 0, drift: 0, depth: false, across: false };   // drift：框誤差的記憶時間（秒），0＝每幀獨立；真實影片約 0.3（相鄰 33 毫秒相關約 0.9）
+//   // depth：車子有長度（v3.7）；false＝以前的「紙板車」
+let wander = null;          // 每條邊目前的誤差與時間
+//   // measured：手機量到的焦距 ÷ 真實焦距（0＝不使用，等於 AUTO_FOCAL 關）
+//   // lens：真實焦距 ÷ 系統以為的；size：真實尺寸 ÷ 常見尺寸
+//   // yaw：手機朝向偏離前進方向幾度（正＝畫面內容往右移）
+//   // camH、pitch：手機實際高度（m）與俯仰角（度，正＝朝上），盲點掃描用
+   // hybrid：models/hybrid-model.json 的內容；null＝純數學
 let W = FRAME.w, H = FRAME.h, F = focalPx(W, H);
 export const NOISE = { edgePx: 0.5, edgeRatio: 0.0147, footRatio: 0.024, dropout: 0.01, glitch: 0.005, pitchDeg: 2.5, yawDeg: 3, stepHz: 1.8 };
 // 「加倍雜訊」（壓力測試）：實測值全部乘 2（陰天、晚上、手抖得比較厲害時）。報告的壓力數據和回歸測試都用這一組，只在這裡改
 export const STRESS_NOISE = { edgePx: 1, edgeRatio: 0.0294, footRatio: 0.048, dropout: 0.02, glitch: 0.01, pitchDeg: 5 };
 
+const LENGTH_M = { bike: 1.7, scooter: 1.8, car: 4.5, bus: 11, truck: 6 };   // 車長（公尺），FRAME.depth 才用
+export const across = s => FRAME.depth && FRAME.across && !!LENGTH_M[s.kind] && Math.hypot(s.vx, s.vz) <= 0.3;
 // 物體：類別、真實高、寬（公尺）。小孩用 person 類別但只有 1.1 m 高（偵測器以為是 1.7 m）
 const KINDS = {
   walker: ["person", 1.7, 0.5], child: ["person", 1.1, 0.35],
-  bike: ["bicycle", 1.0, 0.6], scooter: ["motorcycle", 1.1, 0.7], car: ["car", 1.5, 1.8],
+  bike: ["bicycle", 1.0, 0.6], scooter: ["motorcycle", 1.1, 0.7], car: ["car", 1.5, 1.8], bus: ["bus", 3.2, 2.5], truck: ["truck", 3.0, 2.5],
 };
 // x0/z0：起點（相對使用者，公尺）；vx/vz：物體自己的速度；u：使用者往前走的速度
 export const SCENARIOS = [
@@ -75,6 +84,19 @@ export const VEHICLES = [
   { name: "對向來車從旁邊過 2.5 m", kind: "car", x0: -2.5, z0: 35, vx: 0, vz: -6, u: 1.2 },
   { name: "車正面開過來", kind: "car", x0: 0.2, z0: 25, vx: 0, vz: -4, u: 1.0 },
   { name: "車斜向開過來、會撞上", kind: "car", x0: -5, z0: 15, vx: 5 / 4.5, vz: -15 / 4.5 + 1.0, u: 1.0 },
+  // v3.6：中心不在正前方、但車身會撞到人。以前只看中心，偏 1 m 的車完全不響
+  { name: "車偏右 0.8 m 開過來（車身會撞到）", kind: "car", x0: 0.8, z0: 28, vx: 0, vz: -4, u: 1.1 },
+  { name: "車偏左 1 m 開過來（車身會撞到）", kind: "car", x0: -1.0, z0: 28, vx: 0, vz: -4, u: 1.1 },
+  { name: "停著的車偏 0.8 m（車身會撞到）", kind: "car", x0: 0.8, z0: 14, vx: 0, vz: 0, u: 1.2 },
+  // v3.6 開發中曾把「接近速度 > 4 m/s」當成算錯：小孩矮、速度被高估，跑過來時就不響了
+  { name: "小孩正面跑過來", kind: "child", x0: 0.1, z0: 20, vx: 0, vz: -2.8, u: 1.4 },
+  { name: "小孩斜向跑過來、會撞上", kind: "child", x0: -4, z0: 14, vx: 1.14, vz: -2.5, u: 1.4 },
+  // v3.6：比鏡頭矮的人腳一超出畫面，以前就算不出他在靠近；使用者走得慢時會漏
+  { name: "慢慢走向站著的小孩 0.7 m/s", kind: "child", x0: 0.1, z0: 5, vx: 0, vz: 0, u: 0.7 },
+  { name: "公車正面開過來", kind: "bus", x0: 0.3, z0: 30, vx: 0, vz: -4, u: 1.1 },
+  { name: "公車偏左 1.3 m 開過來（車身會撞到）", kind: "bus", x0: -1.3, z0: 30, vx: 0, vz: -4, u: 1.1 },
+  { name: "停著的卡車偏 0.9 m（車身會撞到）", kind: "truck", x0: 0.9, z0: 14, vx: 0, vz: 0, u: 1.1 },
+  { name: "走過路邊停的公車 2.3 m", kind: "bus", x0: 2.3, z0: 14, vx: 0, vz: 0, u: 1.1 },
   { name: "機車斜向騎過來、會撞上", kind: "scooter", x0: 5, z0: 15, vx: -5 / 4, vz: -15 / 4 + 1.0, u: 1.0 },
 ];
 // 前方距離；有 stopZ 的物體走到那裡就停下（使用者站著不動時）
@@ -89,11 +111,11 @@ function zAt(s, t) {
   return s.stopZ != null ? Math.max(s.stopZ, z) : z;
 }
 
-// 會不會撞上、何時撞上：相對位置 Z ≤ 0.6 m 時橫向 |X| ≤ 0.6 m（兩人各半個身寬再加一點）
+// 會不會撞上、何時撞上：相對位置 Z ≤ 0.6 m 時橫向 |X| ≤ 0.6 m（兩人各半個身寬再加一點）；車身比較寬，半個車寬加半個人寬以內就會撞到（v3.6）
 export function truth(s) {
   for (let t = 0; t < 20; t += 0.01) {
-    const x = s.x0 + s.vx * t, z = zAt(s, t);
-    if (z <= 0.6) return Math.abs(x) <= 0.6 ? t : null;
+    const [x, z] = s.path ? s.path(t) : [s.x0 + s.vx * t, zAt(s, t)];   // path：中途會改變動作的路線
+    if (z <= 0.6) return Math.abs(x) <= Math.max(0.6, (across(s) ? LENGTH_M[s.kind] : KINDS[s.kind][2]) * FRAME.size / 2 + 0.25) ? t : null;
   }
   return null;
 }
@@ -112,16 +134,25 @@ function cameraShift(t, walking) {
 
 // 第 t 秒畫面上的框（沒看到回傳 null）
 function boxAt(s, t, r) {
-  const [label, hm, wm] = KINDS[s.kind], camH = C.CAMERA_HEIGHT_CM / 100;
-  const x = s.x0 + s.vx * t, z = zAt(s, t);
+  const label = KINDS[s.kind][0], hm = KINDS[s.kind][1] * FRAME.size, wm = KINDS[s.kind][2] * FRAME.size, camH = FRAME.camH ?? C.CAMERA_HEIGHT_CM / 100, mid = H / 2 + F * Math.tan(FRAME.pitch * Math.PI / 180);
+  const [x, z] = s.path ? s.path(t) : [s.x0 + s.vx * t, zAt(s, t)];   // path：中途會改變動作的路線
   if (z < 0.3) return null;
   const [dx, dy] = cameraShift(t, s.u > 0);
-  const cx = W / 2 + F * x / z + dx, half = F * wm / 2 / z;
-  let box = [cx - half, H / 2 - F * (hm - camH) / z + dy, cx + half, H / 2 + F * camH / z + dy];
+  const cx = W / 2 + F * (FRAME.yaw ? Math.tan(Math.atan2(x, z) + FRAME.yaw * Math.PI / 180) : x / z) + dx, half = F * wm / 2 / z;
+  let box = [cx - half, mid - F * (hm - camH) / z + dy, cx + half, mid + F * camH / z + dy];
+  // 車有長度：畫面上靠中線的那一邊常是車子較遠的那一端。(x, z) 是離我較近那一面的中心，車身照行駛方向往後延伸；停著的車預設和路平行，FRAME.across＝停著的車都橫著停
+  if (FRAME.depth && LENGTH_M[s.kind]) {
+    const v = Math.hypot(s.vx, s.vz), sgn = s.vz > 0 ? 1 : -1, a = v > 0.3 ? Math.atan2(sgn * s.vx, sgn * s.vz) : 0;     // 車身方向，取往前方延伸的那一頭
+    const len = LENGTH_M[s.kind] * FRAME.size, ex = across(s) ? 0 : len * Math.sin(a), ez = across(s) ? wm : len * Math.cos(a), hw = (across(s) ? len : wm) / 2;
+    for (const e of [-hw, hw]) { const px = x + ex + e, pz = z + Math.max(ez, 0.1), u = W / 2 + F * (FRAME.yaw ? Math.tan(Math.atan2(px, pz) + FRAME.yaw * Math.PI / 180) : px / pz) + dx; box[0] = Math.min(box[0], u); box[2] = Math.max(box[2], u); }
+    if (across(s)) { box[0] = Math.min(box[0], cx - F * hw / z); box[2] = Math.max(box[2], cx + F * hw / z); }
+  }
   // 頭在身體寬度的正中間：中心在畫面外時頭也在外面，看得到的最高點是肩膀（頭頂往下約 18% 身高）
   if (FRAME.headOutShoulder && label === "person" && (cx < 0 || cx > W)) box[1] += F * 0.18 * hm / z;
   const h = box[3] - box[1], sigma = NOISE.edgePx + NOISE.edgeRatio * h, foot = NOISE.edgePx + NOISE.footRatio * h;
-  box = box.map((v, i) => v + (i === 3 ? foot : sigma) * gauss(r));
+  const e = box.map(() => gauss(r));
+  if (FRAME.drift) { const k = wander ? Math.exp((wander.t - t) / FRAME.drift) : 0; e.forEach((v, i) => { e[i] = k * (wander?.e[i] ?? 0) + Math.sqrt(1 - k * k) * v; }); wander = { t, e: [...e] }; }
+  box = box.map((v, i) => v + (i === 3 ? foot : sigma) * e[i]);
   if (r() < NOISE.glitch) box[3] += 0.3 * (box[3] - box[1]);   // 偶爾框錯（框到兩個人、多框到影子）
   box = [Math.max(0, box[0]), Math.max(0, box[1]), Math.min(W - 1, box[2]), Math.min(H - 1, box[3])].map(Math.round);
   if (box[2] - box[0] < 4 || box[3] - box[1] < 8) return null;
@@ -146,9 +177,14 @@ const RANK = { SAFE: 0, NOTICE: 1, DANGER: 2, STOP: 3 };
 // 跑一個場景一次：回傳第一次「注意／危險／停」的時間與 TTC 誤差
 export async function runOnce(s, fps, seed, onFrame = null) {   // onFrame(t, tracks, 真實框)：除錯用
   [W, H] = [FRAME.w, FRAME.h];
-  [frame.width, frame.height, F] = [W, H, focalPx(W, H)];
+  const assumed = C.CAMERA_FOCAL_LENGTH_PX;
+  wander = null;
+  [frame.width, frame.height, F] = [W, H, focalPx(W, H) * FRAME.lens];
+  if (FRAME.measured) C.CAMERA_FOCAL_LENGTH_PX = assumed * FRAME.lens * FRAME.measured;      // 晃動補償、距離門檻也用量到的焦距
   const r = rng(seed), yolo = new SimYolo(), det = new HazardDetector(yolo, null);
   if (FRAME.hybrid) det.useHybrid(FRAME.hybrid);
+  if (FRAME.hybrid && FRAME.measured) det.hybrid.setFocal(FRAME.hybrid.const.FOCAL_640 * FRAME.lens * FRAME.measured);
+  if (FRAME.pitch) det.pitchDeg = FRAME.pitch;
   const tc = truth(s), end = (tc ?? s.sec ?? 12) + 0.3, first = { NOTICE: null, DANGER: null, STOP: null }, ttcErr = [];
   const t0 = r() / fps;   // 起始相位錯開
   for (let k = 0; ; k++) {
@@ -169,6 +205,7 @@ export async function runOnce(s, fps, seed, onFrame = null) {   // onFrame(t, tr
     }
     for (const [name, rank] of Object.entries(RANK)) if (rank && level >= rank && first[name] == null) first[name] = t;
   }
+  C.CAMERA_FOCAL_LENGTH_PX = assumed;
   return { tc, first, ttcErr };
 }
 

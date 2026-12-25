@@ -3,7 +3,7 @@
 
   "_距離": "物體佔畫面多少比例算偏近（橙）／過近（紅）；這是行人的門檻，其他類別會依 PROXIMITY_CLASS_SCALE 放大",
   "PROXIMITY_ORANGE_RATIO": 0.10,
-  "PROXIMITY_RED_RATIO": 0.25,
+  "PROXIMITY_RED_RATIO": 0.225,
 
   "_鏡頭": "鏡頭離地高度（公分，胸前背帶約 120）與焦距（像素，以長邊 640 計；iPhone 13 Pro Max 腳架＋捲尺校正約 545，換手機要重新校正）",
   "CAMERA_HEIGHT_CM": 120.0,

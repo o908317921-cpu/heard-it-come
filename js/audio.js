@@ -105,7 +105,10 @@ export class AudioOutput {
     if (s.speaking || s.pending) {
       // 「停」不能被排隊中的句子擋掉：第一個人的「停」正在念、第二個人的「危險」在排隊時，
       // 第二個人的「停」原本會被丟掉，之後也不會再念（alerts.js 已經記成念過了）
-      if (pri > this.speakingPri || (pri >= C.SPEECH_PRIORITY.urgent && s.pending)) this.hush();
+      // 排隊的句子剛輪到、還沒出聲（onstart 還沒來）時，speakingPri 仍是上一句的：要看最後送出的那句急不急，
+      // 不然「停」會排在一整句「危險，右前方行人」後面，晚一兩秒才念
+      const urgent = pri >= C.SPEECH_PRIORITY.urgent;
+      if (pri > this.speakingPri || urgent && (s.pending || this.currentUtterance?.pri < C.SPEECH_PRIORITY.urgent)) this.hush();
       else if (s.pending) return;
       else queued = true;
     } else {
@@ -114,6 +117,7 @@ export class AudioOutput {
     const u = new SpeechSynthesisUtterance(text);
     u.lang = "zh-TW";
     u.rate = this.rate;
+    u.pri = pri;
     const voices = s.getVoices();
     const voice = voices.find(v => /zh[-_]TW/i.test(v.lang)) || voices.find(v => /^zh/i.test(v.lang));
     if (voice) u.voice = voice;
@@ -137,14 +141,40 @@ export class AudioOutput {
     s.speak(u);
   }
 
+  // 不會過期、又很久才說一次的提醒（電量、鏡頭被擋住、光線不足）：沒念完（被警報打斷或排不進去）就等安靜了再補念，最多補五次
+  sayUntilHeard(text, pri = 0, force = false, tries = 5) {
+    let heard = false;
+    this.say(text, pri, force, () => { heard = true; });
+    const again = () => {
+      if (heard || !tries || !this.running) return;
+      if (this.speaking()) setTimeout(again, 1000);
+      else this.sayUntilHeard(text, pri, force, tries - 1);
+    };
+    setTimeout(again, 1000);
+  }
+
   // 依序念好幾句（中間可以穿插提示音）；開始新的一串或被警報打斷時，舊的就不再繼續
-  speakSteps(steps) {
+  // again：被警報打斷的那句，等警報停了再補念（開始時的「AI 沒有載入」等提醒，以前一被打斷就再也不念）
+  speakSteps(steps, again = false) {
     const token = ++this.stepsToken;
+    let retries = again ? 3 : 0;       // 警報很密時同一句會一直重來，補三次還念不完就算了
     const next = i => {
       if (token !== this.stepsToken || i >= steps.length) return;
       const step = steps[i];
       if (typeof step === "function") setTimeout(() => next(i + 1), step());
-      else this.say(step, 0, true, () => next(i + 1));
+      else {
+        let done = false;
+        this.say(step, 0, true, () => { done = true; next(i + 1); });
+        if (!retries) return;
+        const u = this.currentUtterance;
+        const wait = setInterval(() => {
+          if (done || token !== this.stepsToken) { clearInterval(wait); return; }
+          if (u?.text === step && u === this.currentUtterance || this.beep || this.speaking()) return;
+          clearInterval(wait);
+          retries--;
+          next(Math.max(i, 1));       // 第一句「準備好了」過了就不必補
+        }, 500);
+      }
     };
     next(0);
   }
@@ -191,6 +221,13 @@ export class AudioOutput {
     [0, 0.77, 1.1, 1.42].forEach(d => this.tone(C.BEEP_FREQ_HZ, 120, t + d, 0));
   }
 
+  // 操作說明裡示範輕響：車還在旁邊，但雙方都沒有動
+  demoCalm() {
+    if (!this.ctx) return;
+    const [freq, on, , vol] = C.CALM_BEEP;
+    this.tone(freq, on, this.ctx.currentTime + 0.02, 0, vol);
+  }
+
   // 倒車雷達：只有一種聲音，越近越急促，很近時變長音；語音播放時聲音暫停，震動不停（聲音關閉時也是）
   beepLoop(id) {
     if (!this.running || id !== this.loopId) return;
@@ -200,7 +237,7 @@ export class AudioOutput {
       setTimeout(() => this.beepLoop(id), 100);
       return;
     }
-    const [freq, on, off] = this.beep;
+    const [freq, on, off, vol] = this.beep;
     // 聲音引擎沒開起來（解鎖失敗）時至少還要震動
     if (!this.ctx) {
       if (navigator.vibrate) navigator.vibrate(on);
@@ -209,7 +246,7 @@ export class AudioOutput {
     }
     // 念警報時先讓路；念操作說明、目前狀況時照響，不能因為在聽說明就沒有警示音。
     // 語音送出後到真的出聲之前也照響：這段空檔完全沒聲音的話，等於撞上了才有反應
-    if (this.enabled && (!this.speaking() || this.speakingPri < C.SPEECH_PRIORITY.speed || !this.voiceStarted)) this.tone(freq, on, this.ctx.currentTime + 0.02, this.beepPan);
+    if (this.enabled && (!this.speaking() || this.speakingPri < C.SPEECH_PRIORITY.speed || !this.voiceStarted)) this.tone(freq, on, this.ctx.currentTime + 0.02, this.beepPan, vol);
     if (navigator.vibrate) navigator.vibrate(on);
     setTimeout(() => this.beepLoop(id), on + off);
   }

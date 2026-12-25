@@ -17,8 +17,18 @@ function lowMemoryMode() {
     return false;
   }
 }
-const withGpu = !lowMemoryMode() && typeof navigator !== "undefined" && !!navigator.gpu;
-const ort = await import(withGpu ? "../vendor/ort/ort.webgpu.min.mjs" : "../vendor/ort/ort.wasm.min.mjs");
+// 有 navigator.gpu 但拿不到顯示晶片的手機也用小的：少下載一半。驅動程式可能不回應，最多等 3 秒
+const withGpu = !lowMemoryMode() && typeof navigator !== "undefined" && !!navigator.gpu
+  && !!await Promise.race([navigator.gpu.requestAdapter().catch(() => null), new Promise(ok => setTimeout(ok, 3000))]);
+// 這行失敗的話整個 ort.js 在這個網頁裡就不能再用，所以在這裡自己重試
+let ort;
+for (let left = 2; !ort; left--) {
+  try { ort = await import(withGpu ? "../vendor/ort/ort.webgpu.min.mjs" : "../vendor/ort/ort.wasm.min.mjs"); }
+  catch (e) { if (!left) throw e; await new Promise(ok => setTimeout(ok, 1500)); }
+}
+
+// 只用 CPU 時放到背景執行緒算：在主畫面算的話，每次辨識的一兩百毫秒裡畫面、按鈕、聲音都卡住（12/23 使用者回報手機變慢）
+if (!withGpu && typeof document !== "undefined") ort.env.wasm.proxy = true;
 
 export { ort };
 
@@ -33,12 +43,18 @@ export const INTEGRITY = {
   "ort-wasm-simd-threaded.jsep.wasm": "185b0861a6cd6cbdfb057289338090436483cc59e10a7bc83bd167b15531a51b",
   "ort-wasm-simd-threaded.wasm": "207d02be4591c156b0a98f024f3d58005b5b04c92274d759fb390338c63559ea",
 };
+// 解壓縮後的大小（位元組）。GitHub Pages 會壓縮傳送，回應標頭的大小對不起來，進度要用這裡的數字算
+export const SIZES = {
+  "yolo11n-det-320.onnx": 10615160, "yolo11n-seg.onnx": 11677809, "depth-anything-v2-small-q4f16.onnx": 19126267,
+  "ort-wasm-simd-threaded.jsep.wasm": 21663894, "ort-wasm-simd-threaded.wasm": 11246032,
+};
+const fileName = url => new URL(url, globalThis.location?.href).pathname.split("/").pop();
 export async function sha256Hex(bytes) {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
   return Array.from(digest, b => b.toString(16).padStart(2, "0")).join("");
 }
 async function intact(url, bytes) {
-  const want = INTEGRITY[new URL(url, globalThis.location?.href).pathname.split("/").pop()];
+  const want = INTEGRITY[fileName(url)];
   // shortcut: 不是 https（crypto.subtle 不能用）時沒辦法驗證；手機要 https 才能開鏡頭，實際使用一定驗得到
   if (!want || !globalThis.crypto?.subtle) return true;
   return await sha256Hex(bytes) === want;
@@ -67,7 +83,7 @@ export async function webgpuUsable() {
 }
 
 // 下載模型並存進瀏覽器快取：第二次開啟不必重新下載，也不必等網路。
-// onProgress(0~1) 回報下載進度；伺服器沒給檔案大小時回報 NaN。
+// onProgress(0~1) 回報下載進度；不知道檔案大小時回報 NaN。
 export async function fetchModel(url, onProgress = () => {}) {
   let cache = null;
   try {
@@ -86,7 +102,7 @@ export async function fetchModel(url, onProgress = () => {}) {
   } catch (e) {
     cache = null;             // 無痕模式或非 https 網址時沒有快取，直接下載
   }
-  const bytes = await downloadWithRetry(url, onProgress);
+  const bytes = await downloadWithRetry(url, onProgress, { size: SIZES[fileName(url)] });
   if (!await intact(url, bytes)) {
     const error = new Error(`模型檔案內容不對（可能下載壞了或被換掉），不使用：${url}`);
     error.isDownload = true;  // 再下載一次可能就好了
@@ -102,7 +118,7 @@ export async function fetchModel(url, onProgress = () => {}) {
 const MAX_FAILURES = 5;
 const STALL_MS = 20000;   // Wi-Fi 斷掉時連線常常不會報錯，只是一直等：這麼久沒收到資料就當作斷線
 
-export async function downloadWithRetry(url, onProgress = () => {}, { stallMs = STALL_MS, retryMs = 1500 } = {}) {
+export async function downloadWithRetry(url, onProgress = () => {}, { stallMs = STALL_MS, retryMs = 1500, size = 0 } = {}) {
   let chunks = [], loaded = 0, total = 0, failures = 0, canResume = true, lastError = null;
   while (failures < MAX_FAILURES) {
     const before = loaded;
@@ -112,7 +128,10 @@ export async function downloadWithRetry(url, onProgress = () => {}, { stallMs = 
     try {
       const resuming = loaded > 0 && canResume;
       if (loaded > 0 && !resuming) { chunks = []; loaded = 0; }
-      const res = await fetch(url, { signal: controller.signal, ...(resuming ? { headers: { Range: `bytes=${loaded}-` } } : {}) });
+      // 模型一開始就用「從第 0 個位元組起」的方式要：這樣網站不會壓縮，斷線才能接著下載。GitHub 會壓縮，以前一斷線就從頭來，訊號差時永遠載不完
+      // .wasm 壓縮後只剩四分之一，照舊要壓縮的
+      const range = resuming || canResume && /\.onnx$/.test(url);
+      const res = await fetch(url, { signal: controller.signal, ...(range ? { headers: { Range: `bytes=${loaded}-` } } : {}) });
       if (!res.ok) {
         const error = new Error(`下載模型失敗（HTTP ${res.status}）：${url}`);
         if (res.status === 404 || res.status === 403) failures = MAX_FAILURES;   // 檔案不存在，再試也沒用
@@ -131,7 +150,7 @@ export async function downloadWithRetry(url, onProgress = () => {}, { stallMs = 
         alive();
         chunks.push(value);
         loaded += value.length;
-        onProgress(total ? Math.min(loaded / total, 1) : NaN);
+        onProgress(total || size ? Math.min(loaded / (total || size), 1) : NaN);
       }
       if (total && loaded < total) throw new Error(`模型下載不完整（${loaded}／${total}）`);
       if (total && loaded > total) { chunks = []; loaded = 0; throw new Error("模型下載內容不正確"); }
@@ -144,8 +163,8 @@ export async function downloadWithRetry(url, onProgress = () => {}, { stallMs = 
       clearTimeout(timer);
       lastError = e;
       failures = loaded > before ? 0 : failures + 1;
-      // 接續的要求本身失敗（有些網站不接受）：下一次改成從頭下載
-      if (loaded === before && before > 0) canResume = false;
+      // 指定範圍的要求本身失敗（有些網站不接受）：下一次改成一般方式從頭下載。已經收到一部分時多試幾次，可能只是還沒連上線，不能把收到的丟掉
+      if (loaded === before && (!loaded || failures >= 3)) canResume = false;
       console.warn(`模型下載中斷（已收到 ${loaded} 位元組，連續失敗 ${failures} 次）：`, e);
       // 剛才還有收到資料就馬上接著傳；完全連不上時才慢慢等
       if (failures < MAX_FAILURES) await new Promise(ok => setTimeout(ok, failures ? retryMs * failures : retryMs / 8));

@@ -12,6 +12,11 @@ import { focalPx } from "./analysis.js";
 // 鏡頭俯仰角（度，正 = 朝上、0 = 水平）：zRatio 是重力加速度在螢幕法線（z 軸）的分量 ÷ 總長。
 // 後鏡頭朝 −z；Android 平放螢幕朝上時 z ≈ +1（鏡頭朝地 −90°），iPhone 回報的 z 正負號相反。
 // 離線分析用它求地平線位置（地平線在畫面中線上方 f·tan(俯仰) 像素），才能由腳的位置估距離與來人身高。
+// 手機往左右歪了幾度（0＝畫面是正的）。x、y 是重力在手機兩軸的分量，screenAngle 是螢幕轉了幾度；只看大小，不分哪一邊
+export function cameraRollDeg(x, y, screenAngle = 0) {
+  const [side, up] = screenAngle % 180 ? [y, x] : [x, y];
+  return Math.atan2(Math.abs(side), Math.abs(up)) * 180 / Math.PI;
+}
 export function cameraPitchDeg(zRatio, ios) {
   const z = Math.max(-1, Math.min(1, zRatio));
   return Math.asin(ios ? z : -z) * 180 / Math.PI;
@@ -79,9 +84,64 @@ function bestShift(prev, cur, maxShift) {
   return k - maxShift + Math.max(-0.5, Math.min(0.5, frac));
 }
 
+// 使用者是不是停下來了：走路時身體每一步都會上下震，加速度的大小會跟著變；拿著手機站著幾乎不變。
+// 用大小（不分方向），所以和手機怎麼拿無關；轉動手機也會被當成在走，這時警示照舊，不會因此變安靜
+export class StepSensor {
+  constructor() { this.samples = []; this.known = null; }   // known：上一次判斷 [時間, 在不在走]
+  add(a, now) {                                 // a：含重力的加速度（m/s²）；now：毫秒
+    const n = Math.hypot(a.x, a.y, a.z);
+    if (!Number.isFinite(n)) return;
+    this.samples.push([now, n]);
+    while (now - this.samples[0][0] > 1000) this.samples.shift();
+  }
+  // true 在走、false 停著、null 不知道（沒有感測器、資料太少或已經過時）
+  walking(now) {
+    const v = this.samples;
+    // 手機忙的時候資料會短暫變少：1 秒內沿用上一次的判斷，警示音才不會在輕響和急促之間跳
+    if (v.length < 8 || now - v[v.length - 1][0] > 500 || v[v.length - 1][0] - v[0][0] < 700) return this.known && now - this.known[0] <= 1000 ? this.known[1] : null;
+    const m = v.reduce((s, q) => s + q[1], 0) / v.length;
+    const moving = Math.sqrt(v.reduce((s, q) => s + (q[1] - m) ** 2, 0) / v.length) >= C.WALK_SHAKE_MS2;
+    this.known = [now, moving];
+    return moving;
+  }
+}
+
+// 自動量焦距：只用左右轉（走路時身體本來就會左右擺；上下晃混著往前走造成的位移，比較不準）。
+// estimate() 回傳「長邊 640 畫面」的焦距（像素），樣本不夠或太散時 null
+// 用整段的迴歸斜率，不用逐幀相除：畫面比陀螺儀晚幾十毫秒而且忽長忽短，逐幀的比值會亂跳，斜率則互相抵消
+export class FocalEstimator {
+  constructor() { this.samples = []; this.lastYaw = null; }
+  // flowVx：背景比對的畫面位移（像素／秒）；yaw：陀螺儀（弧度／秒）；longSide：畫面長邊（像素）
+  add(flowVx, yaw, longSide) {
+    if (!Number.isFinite(flowVx) || !Number.isFinite(yaw)) return;
+    if (this.lastYaw != null) this.samples.push([yaw, flowVx * 640 / longSide, this.lastYaw]);
+    this.lastYaw = yaw;
+    if (this.samples.length > 400) this.samples.shift();
+  }
+  static fit(v) {
+    const n = v.length, mx = v.reduce((a, q) => a + q[0], 0) / n, my = v.reduce((a, q) => a + q[1], 0) / n;
+    let xx = 0, xy = 0, yy = 0;
+    for (const [x, y] of v) { xx += (x - mx) ** 2; xy += (x - mx) * (y - my); yy += (y - my) ** 2; }
+    return { f: xy / xx, base: my - xy / xx * mx, yaw: Math.sqrt(xx / n), corr: xy / Math.sqrt(xx * yy) };
+  }
+  estimate() {
+    if (this.samples.length < C.FOCAL_MIN_SAMPLES) return null;
+    // 影像比陀螺儀晚零點幾幀（每支手機不同）：把陀螺儀往前移 0～1 幀，取和畫面最吻合的
+    const all = [0, 0.25, 0.5, 0.75, 1].map(k => this.samples.map(([a, y, b]) => [a + (b - a) * k, y]))
+      .reduce((best, v) => (FocalEstimator.fit(v).corr > FocalEstimator.fit(best).corr ? v : best));
+    const first = FocalEstimator.fit(all), off = all.map(([x, y]) => Math.abs(y - first.base - first.f * x));
+    const limit = 3 * 1.4826 * [...off].sort((a, b) => a - b)[off.length >> 1] + 1;       // 背景比對偶爾認錯的離譜樣本不算
+    const kept = all.filter((_, i) => off[i] <= limit);
+    if (kept.length < C.FOCAL_MIN_SAMPLES) return null;
+    const { f, yaw, corr } = FocalEstimator.fit(kept);
+    return yaw >= C.FOCAL_MIN_YAW && corr >= C.FOCAL_MIN_CORR && f > 300 && f < 1200 ? f : null;
+  }
+}
+
 export class CameraMotionEstimator {
   constructor(mode = null) {
     this.mode = mode || C.CAMERA_MOTION_MODE;
+    this.focal = new FocalEstimator();      // 鏡頭不會變：重新開始偵測（reset）時保留
     this.reset();
   }
 
@@ -129,6 +189,8 @@ export class CameraMotionEstimator {
         && this.prevSize === `${sw}x${sh}`) {
       flowV = this.flow(small, sw, sh, dt, excludeBoxes, k);
     }
+
+    if (gyro && flowV) this.focal.add(flowV[0], gyro[0], Math.max(w, h));
 
     let vx = 0, vy = 0, source = "none";
     if (gyroV && flowV && Math.abs(gyroV[0] - flowV[0]) <= C.MOTION_AGREE_PX_S

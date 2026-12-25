@@ -33,6 +33,30 @@ function greedyMatch(tracks, dets, cost, maxCost) {
   };
 }
 
+// 同一台機車一下說汽車、一下說行人：由這條軌跡最近的辨識投票決定。分兩種用途：
+// rawLabel（判斷用，決定用哪把尺量距離）只在車種之間投；name（畫面和語音叫的名字）人和車一起投。
+// 分開是因為實測人和車混著投去做判斷，辨識改變時會慢一拍、多一次誤報
+const VEHICLES = [["car", "bus", "truck"], ["bicycle", "motorcycle"]], NAMES = ["person", ...VEHICLES.flat()];
+function vote(t, slot, kind, d) {
+  const v = (t[slot] ??= { n: {}, now: null });
+  for (const k of kind) v.n[k] = (v.n[k] ?? 0) * C.CLASS_VOTE_DECAY + (k === d.rawLabel ? d.score : 0);
+  const best = kind.reduce((a, b) => (v.n[b] > v.n[a] ? b : a), d.rawLabel);
+  // 票數接近時（小貨車常常這樣）不換，領先夠多才換
+  if (!kind.includes(v.now) || v.n[best] > C.CLASS_VOTE_LEAD * v.n[v.now]) v.now = best;
+  return v.now;
+}
+function votedLabel(t, d, overlap = 1) {
+  if (overlap < C.CLASS_VOTE_MIN_IOU) t.votes = t.names = undefined;      // 框差很多：可能追到別的東西上了，重新投
+  if (!NAMES.includes(d.rawLabel)) {
+    // 認了好一陣子的機車、行人，偶爾一格被認成椅子或狗：一樣要投票贏了才換，判斷用的類別也先沿用
+    const name = t.names && vote(t, "names", [...NAMES, d.rawLabel], d);
+    return NAMES.includes(name) ? { ...d, rawLabel: t.judged, name } : d;
+  }
+  const kind = VEHICLES.find(k => k.includes(d.rawLabel));
+  t.judged = kind ? vote(t, "votes", kind, d) : d.rawLabel;
+  return { ...d, rawLabel: t.judged, name: vote(t, "names", NAMES, d) };
+}
+
 export class ByteTracker {
   constructor() {
     this.reset();
@@ -49,8 +73,8 @@ export class ByteTracker {
   update(dets, now, camera = { vx: 0, vy: 0 }) {
     this.frameId++;
     const highThresh = Math.min(...Object.values(C.CLASS_CONF_THRESHOLDS));
-    const high = dets.filter(d => d.score >= highThresh);
-    const low = dets.filter(d => d.score < highThresh && d.score >= C.TRACK_LOW_CONF);
+    const high = dets.filter(d => d.score >= highThresh || d.nearBike);
+    const low = dets.filter(d => d.score < highThresh && !d.nearBike && d.score >= C.TRACK_LOW_CONF);
 
     // 用速度推算每條軌跡現在的位置（物體自己的速度＋鏡頭轉動）
     const useOffset = C.TRACK_GMC_OFFSET && Number.isFinite(camera.offsetX) && Number.isFinite(camera.offsetY);
@@ -70,7 +94,7 @@ export class ByteTracker {
     // 實驗三（消融）：不用 ByteTrack，改成只用框重疊率配對一次、低信心框不延續（等同報告的 v3 貪婪配對）
     if (C.ABLATE_TRACKER) return this.greedyOnly(high, iouCost, now, camera);
     const apply = (t, d) => {
-      const dt = now - t.time;
+      const dt = now - t.time, overlap = computeIou(t.predicted, d.box);
       if (dt > 0.02) {
         // 速度存「扣掉鏡頭轉動」之後的值，推算時再加回當下的鏡頭轉動
         const cx = (d.box[0] + d.box[2]) / 2 - (t.box[0] + t.box[2]) / 2;
@@ -81,21 +105,33 @@ export class ByteTracker {
       }
       Object.assign(t, { box: d.box, time: now, lastFrame: this.frameId, lost: false, rawLabel: d.rawLabel, camX: camera.offsetX, camY: camera.offsetY });
       t.hits++;
-      output.push({ id: t.id, det: d });
+      output.push({ id: t.id, det: votedLabel(t, d, overlap) });
     };
 
     // 第一階段：高信心框 ↔ 所有已確認軌跡（含剛遺失的）
     const first = greedyMatch(confirmed, high, fusedCost, C.TRACK_MATCH_THRESH);
     first.matches.forEach(([t, d]) => apply(t, d));
+    // 走路時鏡頭忽左忽右，推算的位置會跑掉：剛剛才看到的軌跡，和沒配到的高信心框再用「上次的位置」試一次。人只配人、車只配車、盆栽只配盆栽（障礙物信心低，以前跟丟一次就再也接不回來：126 號）
+    // 高矮差太多就不是同一個：剛走出畫面的人，編號不能被後面走來的人接走，不然「停」不會再念
+    const sameSize = (a, b) => { const r = (a[3] - a[1]) / (b[3] - b[1]); return r > 0.8 && r < 1.25; };
+    const kindOf = o => VEHICLES.some(k => k.includes(o.rawLabel)) ? "v" : o.rawLabel;
+    const lastCost = (t, d) => (kindOf(t) !== kindOf(d) || !sameSize(t.box, d.box) ? Infinity : 1 - Math.max(computeIou(t.predicted, d.box), computeIou(t.box, d.box)));
+    const again = greedyMatch(first.restTracks.filter(t => now - t.time <= C.TRACK_LOST_HOLD_SEC), first.restDets, lastCost, 1 - C.TRACK_LAST_MIN_IOU);
+    again.matches.forEach(([t, d]) => apply(t, d));
+    const unmatched = new Set(again.matches.map(([t]) => t));
+    first.restTracks = first.restTracks.filter(t => !unmatched.has(t));
+    first.restDets = again.restDets;
     // 第二階段：低信心框 ↔ 還在追蹤中（沒有遺失）的軌跡
     const active = first.restTracks.filter(t => !t.lost);
     const second = greedyMatch(active, low, iouCost, 0.5);
     second.matches.forEach(([t, d]) => apply(t, d));
     for (const t of second.restTracks) t.lost = true;
     // 上一次才出現的新軌跡：這一次再看到才確認，避免單幀誤判建立新物體
-    const third = greedyMatch(unconfirmed, first.restDets, fusedCost, 0.7);
+    // 不乘信心：以前信心 0.4 的機車兩次要重疊 75% 才算同一台，走路一晃就重數，一直滿不了三次（程式/box_drop.py）
+    const third = greedyMatch(unconfirmed, first.restDets, (t, d) => Math.min(fusedCost(t, d) - 0.7, lastCost(t, d) - 1 + C.TRACK_LAST_MIN_IOU), 0);
     third.matches.forEach(([t, d]) => {
-      if (t.hits + 1 >= C.TRACK_CONFIRM_HITS) { t.confirmed = true; apply(t, d); return; }
+      // 這一次看得很清楚（或人已經在面前）就馬上算數，和第一次出現的規則一樣；以前先看到一次模糊的，反而要等滿三次
+      if (t.hits + 1 >= C.TRACK_CONFIRM_HITS || d.score >= C.TRACK_INSTANT_CONF || d.near) { t.confirmed = true; apply(t, d); return; }
       // 還沒看到足夠的次數：更新位置，但先不算數
       const before = output.length;
       apply(t, d);
@@ -105,10 +141,11 @@ export class ByteTracker {
 
     // 剩下的高信心框建立新軌跡（第一次偵測時直接確認）
     for (const d of third.restDets) {
-      if (d.score < (C.CLASS_CONF_THRESHOLDS[d.rawLabel] ?? C.TRACK_NEW_CONF)) continue;
+      if (!d.nearBike && d.score < (C.CLASS_CONF_THRESHOLDS[d.rawLabel] ?? C.TRACK_NEW_CONF)) continue;
       const t = { id: this.nextId++, box: d.box, vx: 0, vy: 0, time: now, lastFrame: this.frameId, camX: camera.offsetX, camY: camera.offsetY,
-                  hits: 1, lost: false, confirmed: d.score >= C.TRACK_INSTANT_CONF, rawLabel: d.rawLabel };
+                  hits: 1, lost: false, confirmed: d.score >= C.TRACK_INSTANT_CONF || !!d.near, rawLabel: d.rawLabel };
       this.tracks.push(t);
+      votedLabel(t, d);
       if (t.confirmed) output.push({ id: t.id, det: d });
     }
     this.tracks = this.tracks.filter(t => !dropped.has(t) && this.frameId - t.lastFrame <= C.TRACK_BUFFER_FRAMES);

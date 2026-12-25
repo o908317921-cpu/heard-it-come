@@ -2,13 +2,15 @@
 // 開啟 tests/index.html 即可執行；加上 ?model=1 會再用真實模型跑公車照片的整合測試。
 import { C, applyUserSettings, classLabel, targetClassIds, COCO_NAMES } from "../js/config.js";
 import * as A from "../js/analysis.js";
-import { AlertEngine, alertLevelOf, sceneSummary, speedDescription, frameSummary } from "../js/alerts.js";
+import { riskFromLevel, AlertEngine, alertLevelOf, sceneSummary, speedDescription, frameSummary, isTrackOfInterest } from "../js/alerts.js";
 import { toCsv, parseOverrides, frameTimes, ttcError, parseLabels, clipAlert, evaluateClips, labelTemplate, boxNoise } from "./video-core.js";
 import { ByteTracker } from "../js/tracker.js";
+import { groundArrowEnd, clipRoad, arrowReady, roadAgrees, boxText, freeSpot } from "../js/overlay.js";
+import { HybridJudge } from "../js/hybrid.js";
 import { HazardDetector } from "../js/detector.js";
-import { CameraMotionEstimator, cameraPitchDeg } from "../js/motion.js";
+import { CameraMotionEstimator, cameraPitchDeg, cameraRollDeg, StepSensor } from "../js/motion.js";
 import { keepLargestComponent, maskElongation } from "../js/yolo.js";
-import { downloadWithRetry, INTEGRITY, sha256Hex } from "../js/ort.js";
+import { downloadWithRetry, INTEGRITY, SIZES, sha256Hex } from "../js/ort.js";
 import { findGroundSteps, trafficLightColor, crosswalkStripes, SceneCues, pickLight, pedestrianSignals } from "../js/scene.js";
 import { FieldLog } from "../js/fieldlog.js";
 import { AudioOutput } from "../js/audio.js";
@@ -186,6 +188,7 @@ function groundDisparity(w = 640, h = 480) {
   return { data, width: w, height: h };
 }
 function fillRect(d, x0, y0, x1, y1, v) { for (let y = y0; y < y1; y++) d.data.fill(v, y * d.width + x0, y * d.width + x1); }
+test("整面牆貼在面前（深度都一樣）要報障礙物", () => eq(A.findDepthHazards({ data: new Float32Array(64 * 48).fill(5), width: 64, height: 48 }, 32).map(z => z.kind), ["obstacle"]));
 test("空曠的路沒有障礙", () => eq(A.findDepthHazards(groundDisparity(), 320), []));
 test("頭部高度的樹枝", () => {
   const d = groundDisparity();
@@ -256,6 +259,43 @@ test("陀螺儀角速度換算成像素", () => {
   eq(m.source, "gyro");
   close(m.vx, A.focalPx(640) * 0.2 * C.GYRO_GAIN);
 });
+test("自動量焦距：畫面位移 ÷ 陀螺儀角速度，鏡頭不同量得出來；轉得太慢或兩者對不起來時不採用", () => {
+  const base = texturedImage();
+  for (const f of [440, 545, 640]) {
+    const est = new CameraMotionEstimator("auto");
+    let x = 40;
+    for (let i = 0; i < 60; i++) {                                   // 左右來回各 10 像素，每秒 10 幀
+      est.update(crop(base, 640, 480, x, x + 560), 560, 480, i / 10, { gyro: [i ? (i % 2 ? 1 : -1) * 100 / f : 0, 0] });
+      x += i % 2 ? 10 : -10;
+    }
+    const got = est.focal.estimate(), want = f * 640 / 560;          // 換算成長邊 640 的焦距
+    assert(got != null && Math.abs(got / want - 1) < 0.12, `焦距 ${want.toFixed(0)} 量到 ${got}`);
+    est.reset();
+    assert(est.focal.estimate() === got, "重新開始偵測時要保留");
+  }
+  const slow = new CameraMotionEstimator("auto").focal;
+  for (let i = 0; i < 100; i++) slow.add(i % 2 ? 30 : -30, i % 2 ? 0.05 : -0.05, 640);
+  eq(slow.estimate(), null, "轉太慢");
+  for (let i = 0; i < 100; i++) slow.add(150 * Math.sin(i * 2.4), 0.25 * Math.sin(i), 640);
+  eq(slow.estimate(), null, "對不起來");
+  eq(C.AUTO_FOCAL, false, "還沒有用真的手機驗證，預設只量不用");
+});
+test("settings.json 改了焦距，混合判斷要跟著改（以前停在模型檔的預設值，兩邊算出不同距離）", async () => {
+  const det = new HazardDetector(new FakeYolo(() => 200), null), old = C.CAMERA_FOCAL_LENGTH_PX;
+  let got = null;
+  det.hybrid = { setFocal: f => { got = f; }, apply() {} };
+  try {
+    C.CAMERA_FOCAL_LENGTH_PX = 700;
+    await det.process(scene, 0.1);
+  } finally { C.CAMERA_FOCAL_LENGTH_PX = old; }
+  eq(got, 700, "混合判斷用的焦距");
+});
+test("手機左右歪幾度：直拿、橫拿、往哪一邊歪都量得對", () => {
+  const near = (a, b) => assert(Math.abs(a - b) < 1e-6, `${a} 應為 ${b}`), s = Math.sin(Math.PI / 9), c = Math.cos(Math.PI / 9);
+  near(cameraRollDeg(0, 1), 0); near(cameraRollDeg(0, -1), 0);      // iPhone 的正負號和 Android 相反
+  near(cameraRollDeg(s, c), 20); near(cameraRollDeg(-s, c), 20); near(cameraRollDeg(-s, -c), 20);
+  near(cameraRollDeg(c, s, 90), 20); near(cameraRollDeg(1, 0, -90), 0); near(cameraRollDeg(1, 0, 0), 90);      // 鎖定直向卻橫著拿
+});
 test("行走路徑跟著平均朝向", () => {
   const est = new CameraMotionEstimator("gyro");
   const img = texturedImage();
@@ -314,7 +354,9 @@ test("模型與執行環境的雜湊跟網站上的檔案一致（換模型時�
     const url = (name.endsWith(".wasm") ? "../vendor/ort/" : "../models/") + name;
     const res = await fetch(url, { cache: "no-store" });
     assert(res.ok, `${name} 讀不到`);
-    eq(await sha256Hex(new Uint8Array(await res.arrayBuffer())), want, name);
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    eq(await sha256Hex(bytes), want, name);
+    eq(SIZES[name], bytes.length, `${name} 的大小（進度條用）`);
   }
 });
 test("settings.json：安全門檻超出範圍、外部模型網址、打開消融開關都略過（威脅模型 R02）", () => {
@@ -332,18 +374,26 @@ test("settings.json：安全門檻超出範圍、外部模型網址、打開消�
 test("追蹤器：走路晃動中漏抓一幀，用實際累積的鏡頭位移推算，ID 不變", () => {
   // 手機半步換一次方向：漏抓期間畫面實際只移了 +10 px，但「現在」的轉動速度是往回 -300 px/s
   const run = useOffset => {
-    const saved = C.TRACK_GMC_OFFSET;
-    C.TRACK_GMC_OFFSET = useOffset;
+    const saved = C.TRACK_GMC_OFFSET, last = C.TRACK_LAST_MIN_IOU;
+    C.TRACK_GMC_OFFSET = useOffset; C.TRACK_LAST_MIN_IOU = 2;      // 只看位移推算：關掉「用上次的位置再試一次」
     try {
       const tr = new ByteTracker(), det = x => [{ box: [x, 100, x + 60, 300], score: 0.9, rawLabel: "person" }];
       const a = tr.update(det(100), 0, { vx: 0, vy: 0, offsetX: 0, offsetY: 0 })[0].id;
       tr.update([], 0.25, { vx: 300, vy: 0, offsetX: 6, offsetY: 0 });
       const b = tr.update(det(110), 0.5, { vx: -300, vy: 0, offsetX: 10, offsetY: 0 })[0].id;
       return a === b;
-    } finally { C.TRACK_GMC_OFFSET = saved; }
+    } finally { C.TRACK_GMC_OFFSET = saved; C.TRACK_LAST_MIN_IOU = last; }
   };
   assert(!run(false), "（對照）用現在的轉動速度乘時間會配不上");
   assert(run(true), "用累積位移要配得上，ID 不變");
+});
+test("追蹤器：近處信心只有 0.25 的機車連續三次就算數，一次不算；沒標近處的照舊不要", () => {
+  const seen = nearBike => {
+    const tr = new ByteTracker();
+    return [0, 0.17, 0.33].map(t => tr.update([{ box: [0, 350, 80, 500], score: 0.25, rawLabel: "motorcycle", nearBike }], t).length);
+  };
+  eq(seen(true), [0, 0, 1]);
+  eq(seen(false), [0, 0, 0]);
 });
 test("追蹤器：漏抓兩次後 ID 不變", () => {
   const tr = new ByteTracker();
@@ -369,6 +419,24 @@ test("追蹤器：信心高馬上算，信心普通要連續看到三次", () =>
   eq(slow.update(det(0), 0.1), []);
   eq(slow.update(det(2), 0.2), []);
   eq(slow.update(det(4), 0.3).length, 1);
+});
+test("箭頭：文字說靠近、路線卻往遠處走就不畫", () => {
+  const up = [[100, 400], [100, 380]], down = [[100, 400], [100, 430]];
+  assert(!roadAgrees({ heading: "near" }, up)); assert(roadAgrees({ heading: "near" }, down));
+  assert(!roadAgrees({ heading: "away" }, down)); assert(roadAgrees({ heading: "cross" }, up)); assert(roadAgrees({ heading: null }, down));
+});
+test("追蹤器：先看到一次模糊的，下一次看得很清楚就馬上算", () => {
+  const t = new ByteTracker(), det = score => [{ box: [100, 100, 180, 300], score, rawLabel: "person" }];
+  eq(t.update(det(0.5), 0), []); eq(t.update(det(0.8), 0.2).length, 1);
+});
+test("追蹤器：推算位置跑掉時用上次的位置接回來；高矮差很多的不接", () => {
+  const again = box => {
+    const t = new ByteTracker(), d = b => [{ box: b, score: 0.9, rawLabel: "person" }];
+    t.update(d([100, 100, 160, 300]), 0); t.update(d([120, 100, 180, 300]), 0.2);     // 往右每秒 100，下一次會推算到 165
+    return t.update(d(box), 0.65)[0].id;
+  };
+  eq(again([120, 100, 180, 300]), 1);           // 其實停住了
+  eq(again([120, 100, 180, 250]), 2);           // 矮很多：是別人
 });
 test("遮罩：只留最大連通區域、長條形長寬比高", () => {
   const w = 10, h = 10, m = new Uint8Array(w * h);
@@ -502,20 +570,27 @@ test("實拍 IMG_4571：頭比身體晚進畫面，進場那段的樣本不能�
     close(A.computeTtc(400, A.loomingDhDt(frontal, 400, new Set(["bottom"]))), truth, 1e-6);
   } finally { C.LOOMING_ENTRY_TRIM = saved; }
 });
+// 模擬的 first.DANGER 把「很近」也算進去；只想驗碰撞預測時用這個
+async function predictedHit(runOnce, scenario, fps, seed) {
+  let hit = false;
+  await runOnce(scenario, fps, seed, (t, tracks) => { hit ||= tracks.some(x => x.inCollisionZone && x.ttcSec <= C.TTC_WARN_SEC); });
+  return hit;
+}
 test("模擬也重現得出頭晚進畫面的假警報：從右前方很近處斜切進來、從面前 1.3 m 經過，不能喊危險／停（LOOMING_ENTRY_TRIM）", async () => {
   // 11-29 模擬器加入「頭在畫面外時框上緣是肩膀」之後，調參種子 21–36 × 每秒 4/7/10 幀：不修剪 2/48 次誤報、修剪 0/48
   const { EXTRA, runOnce } = await import("./sim.js");
   const s = EXTRA.find(x => x.name.startsWith("右前方很近處斜切進畫面"));
   // 這組亂數是在焦距 430（較廣的鏡頭）的模擬世界找到的，對照組固定在 430 重現；修剪後在 430 與目前的焦距都不能誤報
   const [saved, focal] = [C.LOOMING_ENTRY_TRIM, C.CAMERA_FOCAL_LENGTH_PX];
+  const predictsHit = () => predictedHit(runOnce, s, 7, 26007);   // 從面前 1.3 m 經過時念「很近」是對的，不算誤報
   try {
     C.CAMERA_FOCAL_LENGTH_PX = 430;
     C.LOOMING_ENTRY_TRIM = false;
-    assert((await runOnce(s, 7, 26007)).first.DANGER != null, "（對照）不修剪時會誤報");
+    assert(await predictsHit(), "（對照）不修剪時會誤報");
     C.LOOMING_ENTRY_TRIM = true;
-    assert((await runOnce(s, 7, 26007)).first.DANGER == null, "修剪後不該誤報");
+    assert(!await predictsHit(), "修剪後不該誤報");
     C.CAMERA_FOCAL_LENGTH_PX = focal;
-    assert((await runOnce(s, 7, 26007)).first.DANGER == null, "目前焦距、修剪後不該誤報");
+    assert(!await predictsHit(), "目前焦距、修剪後不該誤報");
   } finally { [C.LOOMING_ENTRY_TRIM, C.CAMERA_FOCAL_LENGTH_PX] = [saved, focal]; }
 });
 test("手機直拿與橫拿的焦距相同", () => {
@@ -713,6 +788,12 @@ test("目前狀況：最危險的先念、長度有限", () => {
   assert(text.startsWith("偵測到 6 個物體。") && text.split("行人").length - 1 === C.SCENE_MAX_ITEMS);
   assert(text.endsWith(`另外還有 ${6 - C.SCENE_MAX_ITEMS} 個。`), text);
 });
+test("目前狀況：一模一樣的合成「2 個」，不重複念、不擠掉別的", () => {
+  const at = (label, horizontalPosition) => track({ label, horizontalPosition, distanceAgrees: true, distanceM: 4, speedMs: 0 });
+  const same = [at("行人", "left"), at("行人", "left"), at("行人", "left"), at("機車", "right")];
+  eq(sceneSummary(same), "偵測到 4 個物體。左前方 3 個行人，約 4 公尺；右前方機車，約 4 公尺。");
+  eq(sceneSummary(same, [], 1), "偵測到 4 個物體。左前方 3 個行人，約 4 公尺。另外還有 1 個。");
+});
 test("目前狀況：排序跟語音同一套分級，風險百分比只是顯示", () => {
   // 風險百分比很高、但沒有要撞上的（例如很大的框）排在真正會撞上的後面
   const big = track({ trackId: 1, distanceM: 3, collisionProbability: 95 });
@@ -720,8 +801,15 @@ test("目前狀況：排序跟語音同一套分級，風險百分比只是顯�
   assert(sceneSummary([big, hit]).startsWith("偵測到 2 個物體。正前方腳踏車"), sceneSummary([big, hit]));
   eq(frameSummary([big, hit]).highest.label, "腳踏車");
 });
-test("說出口的距離：框高與深度圖不一致時不念公尺數", () => {
-  eq(sceneSummary([track({ distanceM: 4.2, distanceAgrees: false })]), "偵測到 1 個物體。正前方行人。");
+test("說出口的距離：框高與深度圖不一致時不念公尺數；沒有深度時看得到整個人才念", () => {
+  const say = o => sceneSummary([track({ distanceM: 4.2, distanceAgrees: false, ...o })]).slice(10);
+  eq(say({}), "正前方行人，約 4 公尺。");                                    // 沒有深度：整個人都看得到就能念
+  eq(say({ occluded: true }), "正前方行人。"); eq(say({ depthM: 2.5 }), "正前方行人。"); eq(say({ rawLabel: "car", label: "汽車" }), "正前方汽車，約 4 公尺。");
+  eq(["car", "bus"].map(rawLabel => say({ rawLabel, label: "車", truncated: rawLabel === "car" ? ["left"] : [] })), ["正前方車。", "正前方車。"], "被切到的車、沒驗證過的公車不念公尺");
+  eq(say({ truncated: ["bottom", "left"], distanceM: 1.7 }), "正前方行人，2 公尺內。"); eq(say({ truncated: ["left"] }), "正前方行人，約 4 公尺。");
+  // 靠近與否和畫面上寫的同一個判斷；量不到速度才看框有沒有變大
+  eq(["near", "cross", "away"].map(heading => say({ approachState: "approaching", speedMs: 1, heading })), ["靠近", "橫越", "遠離"].map(w => `正前方行人，約 4 公尺，正在${w}。`));
+  eq(say({ approachState: "approaching", speedMs: 0.1, heading: "near" }), "正前方行人，約 4 公尺。"); eq(say({ approachState: "approaching" }), "正前方行人，約 4 公尺，正在靠近。");
   // 4 公尺左右的行人：框高與深度圖一致才可以念
   const h = A.focalPx(640, 480) * C.CLASS_REAL_HEIGHT_CM.person / 100 / 4;
   const box = [300, 240 - h / 2, 300 + h / 3, 240 + h / 2];
@@ -751,6 +839,56 @@ test("跟人說話、排隊：不會一直念，警示音 8 秒後停", () => {
   assert(gaps.every((g, i) => i === 0 || g >= gaps[i - 1] - 0.11), `間隔要愈來愈長：${gaps}`);
   assert(log[50].beep, "剛開始要有警示音");
   assert(log.slice(100).every(e => !e.beep), "持續 8 秒沒有更靠近就停");
+});
+// 站在停著的車旁邊（v3.6）：walking 由動作感測器決定，null＝不知道
+const carAt = (w, o = {}) => track({ trackId: 1, rawLabel: "car", label: "車輛", proximityLevel: "RED", distanceM: 1.3, box: [240 - w / 2, 200, 240 + w / 2, 400], ...o });
+const runCar = (engine, width, walking, from, sec) => { const out = []; for (let k = 0; k < sec * 10; k++) { const t = from + k / 10; out.push(engine.update([].concat(width(t)), t, false, { walking: walking(t) })); } return out; };
+test("偵測已經在變慢，又卡住 4 秒：警告不能消失；恢復正常速度才消失", () => {
+  const e = new AlertEngine(4), at = t => e.update([], t, false).lowFps;
+  let t = 0; for (; t < 6; t += 0.5) at(t);
+  assert(at(t), "每秒 2 格要警告"); assert(at(t += 4), "越卡越顯示正常");
+  for (let i = 0; i < 20; i++) at(t += 0.1);
+  assert(!at(t += 0.1), "恢復後要消失");
+  const ok = new AlertEngine(4); for (t = 0; t < 5; t += 0.1) ok.update([], t, false);
+  assert(!ok.update([], t + 10, false).lowFps, "正常時切出去再回來不算慢");
+});
+test("人還在身邊（距離過近）不念「警報解除」，離開 3 秒後才念", () => {
+  const run = level => {
+    const e = new AlertEngine(0), said = [];
+    for (let i = 0; i <= 180; i++) {
+      const hit = i < 20, tr = track({ ageSec: 9, distanceM: 1.2, proximityLevel: i < 80 ? level : "GREEN", inCollisionZone: hit, ttcSec: hit ? 1.5 : Infinity });
+      for (const s of e.update([tr], i / 10, false).speech) if (s[0] === C.CLEAR_TEXT) said.push(i / 10);
+    }
+    return said;
+  };
+  const near = run("RED"), far = run("GREEN");
+  assert(far.length === 1 && far[0] < 7, "沒人在旁邊照舊：" + far);
+  assert(near.length === 1 && near[0] >= 10.5, "人還在 1.2 公尺就說解除：" + near);
+});
+test("車旁停下：約 2 秒後改成輕響，不念「警報解除」；又開始走馬上恢復急促", () => {
+  const e = new AlertEngine(0), log = runCar(e, () => carAt(300), t => t < 2, 0, 12);
+  assert(log[15].beep && log[15].beep !== C.CALM_BEEP, "還在走時要急促");
+  assert(log.slice(45).every(u => u.beep === C.CALM_BEEP), "停下後要一直有輕響，不能完全安靜");
+  assert(!log.some(u => u.speech.some(q => q[0] === C.CLEAR_TEXT)), "車還在旁邊，不能說警報解除");
+  const again = runCar(e, () => carAt(300), () => true, 12, 1);
+  assert(again[0].beep && again[0].beep !== C.CALM_BEEP, "又開始走要馬上恢復");
+});
+test("車旁停下：車子變大、旁邊有人靠近、不知道有沒有在走時，都不能變成輕響", () => {
+  const e = new AlertEngine(0);
+  runCar(e, () => carAt(300), () => false, 0, 5);
+  const grow = runCar(e, t => carAt(300 * (1 + 0.1 * (t - 5))), () => false, 5, 2);
+  assert(grow.slice(12).every(u => u.beep && u.beep !== C.CALM_BEEP), "車子開過來");
+  const p = new AlertEngine(0);
+  runCar(p, () => carAt(300), () => false, 0, 5);
+  const person = runCar(p, () => [carAt(300), nearPerson(0.9, 2)], () => false, 5, 1);
+  assert(person[2].beep && person[2].beep !== C.CALM_BEEP, "旁邊的人照樣急促");
+  assert(runCar(new AlertEngine(0), () => carAt(300), () => null, 0, 6).every(u => u.beep !== C.CALM_BEEP), "沒有感測器時照舊");
+});
+test("停下偵測：走路、站著、沒有資料、資料過時", () => {
+  const feed = (g, shake, from = 0) => { for (let k = 0; k <= 60; k++) g.add({ x: 0, y: 9.8 + shake * Math.sin(k * 0.226), z: 0.1 }, from + k * 20); };
+  const a = new StepSensor(); eq(a.walking(0), null, "沒有資料");
+  feed(a, 1.2); eq(a.walking(1200), true, "走路"); eq(a.walking(1900), true, "短暫沒有資料先沿用"); eq(a.walking(3000), null, "資料過時");
+  feed(a, 0.05, 1220); eq(a.walking(2420), false, "站著");
 });
 test("又靠近了：警示音立刻恢復", () => {
   const engine = new AlertEngine(0);
@@ -848,6 +986,25 @@ function fakeFrame(w = 64, h = 48, blank = false) {
 }
 // 偵測器用 640×480 的座標算，假畫面也要同尺寸（亮度內容用小圖放大太慢，直接產生）
 const scene = fakeFrame(640, 480), dark = fakeFrame(640, 480, true);
+test("手機慢（每秒 2 格）時正常走近，不能把框變大當成框錯而沿用舊的大小；突然大一倍半的單格才擋", async () => {
+  const walk = async (dt, sizes) => {
+    const det = new HazardDetector(new FakeCrowd(n => { const h = sizes[n]; return [[320 - h * 0.18, 470 - h, 320 + h * 0.18, 470]]; }), null), out = [];
+    for (let i = 0; i < sizes.length; i++) out.push((await det.process(scene, i * dt))[0].occupancyRatio);
+    return out.at(-1) / out[0];
+  };
+  const sizes = [4, 3.4, 2.8, 2.2, 1.6].map(z => 600 / z);
+  close(await walk(0.5, sizes), (4 / 1.6) ** 2, 0.1);
+  // 對照：每秒 10 格、一格之內突然大這麼多，仍然是框錯
+  close(await walk(0.1, [200, 200, 200, 200, 260]), 1, 0.01);
+});
+test("腳在畫面外、鏡頭往上抬：頭往下掉但整個人在變大，不能當成在遠離", async () => {
+  // 149 號開頭的框（360×640，每秒 3 格）：人從旁邊跨到正前方 1.3 公尺
+  const boxes = [[16, 0, 173, 354], [65, 0, 216, 467], [119, 75, 285, 638], [129, 66, 359, 639]], tall = fakeFrame(360, 640);
+  const go = async list => { const det = new HazardDetector(new FakeCrowd(n => [list[n]]), null), out = []; for (let i = 0; i < list.length; i++) out.push((await det.process(tall, i / 3))[0]); return out; };
+  eq((await go(boxes)).slice(2).map(r => [r.proximityLevel, r.onCourse]), [["RED", true], ["RED", true]]);
+  // 對照：腳在畫面外、真的在走遠（框一路變小）仍然不算
+  eq((await go([[60, 40, 300, 639], [75, 90, 285, 639], [90, 140, 270, 639], [100, 190, 260, 639]])).at(-1).onCourse, false);
+});
 async function runDetector(frames, fps, heightOf) {
   const yolo = new FakeYolo(heightOf), det = new HazardDetector(yolo, null), results = [];
   for (let i = 0; i < frames; i++) results.push(await det.process(scene, (i + 1) / fps));
@@ -952,6 +1109,23 @@ test("誤判：低信心要連續看到才算，一閃而過不算", async () =>
   for (let i = 0; i < 15; i++) tracks = await det3.process(scene, (i + 1) / 10);
   eq(tracks.length, 0, "信心太低不算");
 });
+test("近處機車：信心 0.3 以上馬上算數，0.2～0.3 要連續三次；遠處的照舊不要", async () => {
+  const counts = async (box, score, rawLabel = "motorcycle") => {
+    const yolo = new FakeCrowd(() => []);
+    yolo.detect = async () => [{ box, score, rawLabel }];
+    const det = new HazardDetector(yolo, null), out = [];
+    for (let i = 0; i < 4; i++) out.push((await det.process(scene, (i + 1) / 6)).length);
+    return out;
+  };
+  const near = [100, 200, 260, 420], far = [100, 120, 260, 300];
+  eq(await counts(near, 0.32), [1, 1, 1, 1]);
+  eq(await counts(near, 0.25), [0, 0, 1, 1]);
+  eq(await counts(far, 0.32), [0, 0, 0, 0]);
+  eq(await counts(far, 0.38), [0, 0, 1, 1]);
+  eq(await counts(far, 0.42), [1, 1, 1, 1]);
+  eq(await counts([100, 120, 260, 250], 0.42), [0, 0, 1, 1], "約 10 公尺外照舊等三次");
+  eq(await counts(near, 0.32, "car"), [0, 0, 0, 0], "只放寬機車");
+});
 test("鏡頭被擋住：不送深度模型，也不會說頭上有障礙", async () => {
   let submitted = 0, result = null;
   const depth = { available: true, submit() { submitted++; return true; }, latest() { return result; } };
@@ -988,6 +1162,15 @@ test("暫留不能把一個假 TTC 倒數成「停」：之後量到框沒在長
   assert(before === "DANGER" || before === "STOP", `（對照）沒放掉暫留時會誤報，實際 ${before}`);
   assert(after !== "DANGER" && after !== "STOP", `放掉暫留後不該喊危險／停，實際 ${after}`);
 });
+test("車已經開過去、越來越遠：框被左邊切到也不能把最初的估計倒數成「停」", async () => {
+  // 131 號 166～167.5 秒的真實框（救護車從左邊超過去），每秒 6 格
+  const boxes = [[0, 101, 107, 401], [0, 93, 118, 455], [0, 84, 117, 445], [0, 88, 112, 397], [0, 89, 103, 368], [0, 113, 126, 385], [0, 126, 129, 374], [0, 127, 125, 357], [0, 145, 110, 351]];
+  const yolo = new FakeYolo(() => 100); let n = 0;
+  yolo.detect = async () => [{ box: [...boxes[n++]], score: 0.8, rawLabel: "bus" }];
+  const det = new HazardDetector(yolo, null), big = fakeFrame(360, 640), lv = [];
+  for (let i = 0; i < boxes.length; i++) for (const tr of await det.process(big, 1 + i / 6)) lv.push(alertLevelOf(tr));
+  eq(lv, boxes.map(() => "SAFE"), "每一格都要看到車、而且不警告");
+});
 // 下面幾個回歸測試的錯誤，是在實拍校正之前的模擬世界裡用固定亂數重現的：鏡頭焦距 700（比 iPhone 實際的窄）、
 // 框的雜訊是猜的（比實拍大約 2 倍）、畫面是橫的 640×480（手機其實直拿）、頭在畫面外時框上緣還是頭頂。
 // 對照組要在同樣的世界才重現得出來，所以換回去跑
@@ -1023,9 +1206,9 @@ test("斜向切入的人在畫面邊緣、框被切掉一邊：用沒切到的�
   try {
     // 對照組兩個側邊處理都關：只關推回中心時，SI_HOLD_WHEN_SIDE_CUT 也會把它救回來
     [C.SI_SIDE_CUT_CORRECT, C.SI_HOLD_WHEN_SIDE_CUT] = [false, false];
-    assert((await runOnce(oblique, 4, 12004)).first.DANGER == null, "（對照）不修正時會漏報");
+    assert(!await predictedHit(runOnce, oblique, 4, 12004), "（對照）不修正時會漏報");
     C.SI_SIDE_CUT_CORRECT = true;
-    assert((await runOnce(oblique, 4, 12004)).first.DANGER != null, "修正後要喊危險");
+    assert(await predictedHit(runOnce, oblique, 4, 12004), "修正後要喊危險");
   } finally { [C.SI_SIDE_CUT_CORRECT, C.SI_HOLD_WHEN_SIDE_CUT] = saved; }
 }));
 test("斜向切入、框只被一側切到：已判定會撞上就不被殘缺框的單幀落點推翻（SI_HOLD_WHEN_SIDE_CUT）", async () => {
@@ -1072,13 +1255,13 @@ test("路邊站著的人 1.3 m：框貼著右邊而且正往外移（走出畫�
   // tests/sim.js 固定亂數重現：經過時人從右下角走出畫面，推回的中心被切短的高度拉向中間，x/h 一幀跳進半徑
   const { SCENARIOS, runOnce } = await import("./sim.js");
   const road = SCENARIOS.find(s => s.name === "路邊站著的人 1.3 m");
-  const saved = C.SI_EXIT_VETO;
+  const saved = C.SI_EXIT_VETO, last = C.TRACK_LAST_MIN_IOU;
   try {
-    C.SI_EXIT_VETO = false;
+    C.SI_EXIT_VETO = false; C.TRACK_LAST_MIN_IOU = 2;      // 「用上次的位置再試一次」也會讓這個誤報消失，對照時一起關
     assert((await runOnce(road, 10, 22010)).first.DANGER != null, "（對照）沒有走出畫面的判斷時會誤報");
-    C.SI_EXIT_VETO = true;
+    C.SI_EXIT_VETO = true; C.TRACK_LAST_MIN_IOU = last;
     assert((await runOnce(road, 10, 22010)).first.DANGER == null, "走出畫面的人不該誤報");
-  } finally { C.SI_EXIT_VETO = saved; }
+  } finally { C.SI_EXIT_VETO = saved; C.TRACK_LAST_MIN_IOU = last; }
 }));
 test("腳出畫面、腳底向量照最後的 TTC 倒數時，框高算出比較晚的 TTC 不能讓「停」掉下來（GROUND_HOLD_KEEPS_SHORTER）", oldCamera(async () => {
   // 實拍 IMG_4571 7.70 秒：倒數 0.78 秒被框高的 2.84 秒取代。模擬固定亂數重現同樣的情況
@@ -1140,7 +1323,7 @@ test("錯身 0.9 m：落點的橫向擬合用較長的時間窗，外推不再�
   const [saved, savedZ] = [C.SI_WINDOW_SEC, C.SI_SLOPE_SHRINK_Z];
   try {
     C.SI_SLOPE_SHRINK_Z = 0;   // 只看時間窗本身的效果（收斜率也會壓掉這兩個誤報）
-    for (const seed of [21010, 22010]) {
+    for (const seed of [20130, 22010]) {
       C.SI_WINDOW_SEC = 1.0;
       assert((await runOnce(pass, 10, seed)).first.DANGER != null, `（對照）1 秒時間窗會誤報（種子 ${seed}）`);
       C.SI_WINDOW_SEC = saved;
@@ -1173,6 +1356,14 @@ test("確認時間以秒計：每秒 4 幀時不會比每秒 10 幀晚很多才�
   const t10 = await firstZone(10), t4 = await firstZone(4);
   assert(Number.isFinite(t10) && Number.isFinite(t4), `${t10} ${t4}`);
   assert(t4 - t10 <= 0.5, `每秒 4 幀晚了 ${(t4 - t10).toFixed(2)} 秒（10 幀：${t10}、4 幀：${t4}）`);
+});
+test("斜斜走過來、身體已經擋住正中間：就算推算他會走出我的路，也要算擋路", async () => {
+  const yolo = new FakeYolo(() => 300), det = new HazardDetector(yolo, null);
+  let n = 0;
+  yolo.detect = async () => { const h = 330 + n * 14, c = 60 + n++ * 45; return [{ box: [c - h * 0.4, 475 - h, c + h * 0.4, 475], score: 0.9, rawLabel: "person" }]; };
+  let r; for (let i = 0; i < 7; i++) [r] = await det.process(scene, (i + 1) / 6);
+  assert(r.box[0] < 288 && r.box[2] > 352 && r.proximityLevel === "RED", `${r.box} ${r.proximityLevel}`);
+  assert(r.onCourse);
 });
 test("遠離的物體不在路徑上，靜止擋路的在", async () => {
   assert(!(await runDetector(45, 30, n => 300 - n * 4)).results.at(-1)[0].onCourse);
@@ -1411,6 +1602,28 @@ test("交錯：一串人陸續走來，同一句話不會連續念，「停」�
   eq(texts(u), ["停，右前方行人"]);
   eq(texts(new AlertEngine(0).update([track({ trackId: 1, ttcSec: 1, inCollisionZone: true })], 0, false)), ["停，正前方行人"]);
 });
+test("左右兩側同時快撞上：合成一句，一次說完兩邊", () => {
+  const hit = (trackId, horizontalPosition, ttcSec, label = "行人") => track({ trackId, horizontalPosition, ttcSec, label, inCollisionZone: true });
+  eq(texts(new AlertEngine(0).update([hit(1, "right", 1), hit(2, "left", 1.2)], 0, false)), ["停，左右都有行人"]);
+  // 右邊先念，左邊後來才出現：第二句要把兩邊都說出來，之後不再重複
+  const e = new AlertEngine(0);
+  eq(texts(e.update([hit(1, "right", 1.5)], 0, false)), ["停，右前方行人"]);
+  eq(texts(e.update([hit(1, "right", 1.3), hit(2, "left", 1.4)], 0.2, false)), ["停，左右都有行人"]);
+  eq(texts(e.update([hit(1, "right", 1.1), hit(2, "left", 1.2)], 0.4, false)), []);
+  // 另一個人還在「危險」就一起喊過「停」：他跟著變急時不再多念一聲
+  const f = new AlertEngine(0);
+  eq(texts(f.update([hit(1, "right", 2.3), hit(2, "left", 1.7)], 0, false)), ["停，左右都有行人"]);
+  eq(texts(f.update([hit(1, "right", 1.7), hit(2, "left", 1.6)], 0.2, false)), []);
+  eq(texts(new AlertEngine(0).update([hit(1, "right", 1), hit(2, "left", 1.2, "機車")], 0, false)), ["停，左右都有東西"]);
+  // 另一側還早（只到「注意」）、或在正前方：照原本的說法
+  eq(texts(new AlertEngine(0).update([hit(1, "right", 1), hit(2, "left", 2.9)], 0, false)), ["停，右前方行人"]);
+  eq(texts(new AlertEngine(0).update([hit(1, "center", 1), hit(2, "left", 1.2)], 0, false)), ["停，正前方行人"]);
+  // 另一側的人不會撞上、但就在身邊：往那邊躲一樣會撞到，也要一起說；還很遠、或不在路徑上的不算
+  const beside = more => track({ trackId: 2, horizontalPosition: "right", label: "行人", proximityLevel: "RED", ...more });
+  eq(texts(new AlertEngine(0).update([hit(1, "left", 1), beside()], 0, false)), ["停，左右都有行人"]);
+  eq(texts(new AlertEngine(0).update([hit(1, "left", 1), beside({ proximityLevel: "GREEN" })], 0, false)), ["停，左前方行人"]);
+  eq(texts(new AlertEngine(0).update([hit(1, "left", 1), beside({ onCourse: false })], 0, false)), ["停，左前方行人"]);
+});
 test("交錯：判定在邊緣閃爍時，警示音節奏不會快慢快慢亂跳", () => {
   const engine = new AlertEngine(0), patterns = [];
   // 一台橫越的機車（慢節奏），會撞上的判定每隔一幀有、一幀沒有（快節奏）
@@ -1459,18 +1672,61 @@ test("人多：某一幀把兩個人框成一個大框，不算靠近、不算�
   // 站在 4 公尺外不動的人；第 12、20 幀跟旁邊的人被框在一起（寬變兩倍、高多兩成）
   const normal = [290, 180, 350, 350], merged = [290, 150, 410, 350];
   const det = new HazardDetector(new FakeCrowd(n => [n === 12 || n === 20 ? merged : normal]), null), engine = new AlertEngine(0);
+  let shown = null;
   for (let i = 0; i < 30; i++) {
     const tracks = await det.process(scene, (i + 1) / 10);
     assert(!anyDanger(tracks), `第 ${i} 幀誤判會撞上`);
     assert(tracks.every(tr => tr.speedLevel === "slow" && tr.proximityLevel === "GREEN"), `第 ${i} 幀：${tracks.map(tr => tr.speedLevel + tr.proximityLevel)}`);
+    if (i > 5) { shown ??= tracks[0].distanceM; close(tracks[0].distanceM, shown, 0.05); }     // 框錯的那一格，公尺數也不能跳
     const u = engine.update(tracks, (i + 1) / 10, false);
     eq(u.speech, []); eq(u.beep, null);
   }
 });
-test("人多：一出現就很大的框（框錯）先不報很近，持續存在才報", () => {
-  const engine = new AlertEngine(0), big = age => [nearPerson(0.9, 7, { ageSec: age })];
+test("人多：一出現就很大、裡面蓋著別人的框（框錯）先不報很近，持續存在才報", () => {
+  const other = track({ trackId: 3, box: [240, 150, 300, 350], isPredicted: true });
+  assert(new AlertEngine(0).update([nearPerson(0.9, 7, { ageSec: 0, box: [200, 0, 420, 480] }), track({ trackId: 3, box: [280, 180, 310, 260] })], 0, false).beep, "蓋住的是遠處的小人：不是合併，馬上響");
+  const engine = new AlertEngine(0), big = age => [nearPerson(0.9, 7, { ageSec: age, box: [200, 100, 420, 470] }), other];
   eq(engine.update(big(0), 0, false).speech, []); eq(engine.update(big(0.1), 0.1, false).beep, null);
   eq(texts(engine.update(big(C.ALARM_MIN_TRACK_AGE_SEC), 0.5, false)), ["正前方，行人很近"]);
+});
+test("騎士：放大看到兩次車才改名，停在人前面的車不算，正要撞上時不花時間看", async () => {
+  const person = { trackId: 1, rawLabel: "person", box: [100, 100, 160, 300], label: "行人" }, bike = (low, score) => [{ rawLabel: "motorcycle", score, box: [95, 200, 165, 300 + low] }];
+  const run = async (low, danger = false, score = 0.3) => {
+    let asked = 0; const D = new HazardDetector({ look: async () => { asked++; return bike(low, score); } }, null), names = [];
+    if (danger) D.trackedObjects.set(9, { inCollisionZone: true, ttcSec: 1 });
+    for (const t of [0, 0.2, 0.8, 1.2, 1.4]) { const d = { ...person }; d.label = D.riderLabel(d, [], t); await D.zoomRiders(null, [d], 360, 640, t); names.push(d.label); }
+    return [names.join(), asked];
+  };
+  eq((await run(10))[0], "行人,行人,機車,機車,機車"); eq((await run(10))[1], 2);
+  eq((await run(10, false, 0.6))[0], "機車,機車,機車,機車,機車");      // 看得很清楚：一次就算
+  eq((await run(120, false, 0.6))[0], "行人,行人,行人,行人,行人");
+  eq((await run(10, true))[1], 0);
+  const slow = new HazardDetector({ look: async () => { throw new Error("慢的手機不能再放大"); } }, null); slow.lastDetectMs = 300; slow.riderLabel(person, [], 0);
+  await slow.zoomRiders(null, [person], 360, 640, 0);
+});
+test("汽車的公尺數：整台都看得到時只用框高，不混面積", () => {
+  const box = [100, 250, 260, 350], [m] = A.distanceEstimates("car", box, 0.5, 0.75, 360, 640), [bike] = A.distanceEstimates("motorcycle", box, 0.5, 0.45, 360, 640);
+  close(m, A.pinholeDistanceM("car", 100, 360, 640), 1e-6);
+  assert(bike < A.pinholeDistanceM("motorcycle", 100, 360, 640));
+});
+test("箭頭：近到 0.8 公尺內還在靠近的人，箭頭不能往遠處指", () => {
+  const end = z => groundArrowEnd({ ...track({ box: [0, 219, 75, 638] }), groundVector: { x: 0, z, vx: 0, vz: -2 } });
+  assert(end(3)[1] > 638); assert(end(0.53)[1] >= 638);
+});
+test("停在旁邊 5 公尺內的車也要有框和公尺數，遠處沒在動的才畫成背景", () => {
+  const car = distanceM => ({ ...track({ rawLabel: "car", label: "汽車", distanceM }), proximityLevel: "GREEN", speedLevel: "slow", speedPctS: 0, ttcSec: Infinity });
+  eq([2, 5, 9].map(d => isTrackOfInterest(car(d))), [true, true, false]);
+});
+test("過近：獨自冒出來的人看到一格就響；框裡蓋著別人時，慢的手機（每秒 3 格）才一格就響；障礙物一律要等", () => {
+  const other = track({ trackId: 3, box: [240, 150, 300, 350] }), box = [200, 100, 420, 470];
+  const first = (fps, o = {}, more = []) => {
+    const engine = new AlertEngine(0); let u;
+    for (let i = 1; i <= 12; i++) u = engine.update(i < 12 ? [] : [nearPerson(0.9, 7, { ageSec: 0, box, ...o }), ...more], i / fps, false);
+    return !!u.beep;
+  };
+  eq([3, 5, 6, 10].map(f => first(f)), [true, true, true, true]);
+  eq([3, 5, 6, 10].map(f => first(f, {}, [other])), [true, false, false, false]);
+  eq(first(3, { rawLabel: "chair", label: "障礙物" }), false);
 });
 test("框高成長率：一兩個跳掉的樣本不影響（Theil–Sen）", () => {
   const ts = [0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7], clean = ts.map(t => 1190 / (9 - 2.5 * t));
@@ -1502,7 +1758,7 @@ function fakeServer(script) {
       if (step.cut != null) c.error(new TypeError("network error")); else c.close();
     } });
     const size = DATA.length - start;
-    return new Response(stream, { status: range && !step.noRange ? 206 : 200, headers: { "content-length": String(size) } });
+    return new Response(stream, { status: range && !step.noRange ? 206 : 200, headers: { "content-length": String(step.gzip ? 400 : size), ...(step.gzip ? { "content-encoding": "gzip" } : {}) } });
   };
   return { seen, restore: () => { globalThis.fetch = real; } };
 }
@@ -1516,12 +1772,21 @@ async function downloadsCompletely(script, check = () => {}) {
     check(srv.seen);
   } finally { srv.restore(); }
 }
-test("下載：傳到一半斷線，接著傳不用重來", () => downloadsCompletely([{ cut: 400 }, {}], s => eq(s, ["", "bytes=400-"])));
+test("下載：傳到一半斷線，接著傳不用重來", () => downloadsCompletely([{ cut: 400 }, {}], s => eq(s, ["bytes=0-", "bytes=400-"], "第一次就要指定範圍，GitHub 才不會壓縮、斷線才接得下去")));
 test("下載：反覆斷線只要有進度就繼續", () => downloadsCompletely(
   [100, 200, 300, 400, 500, 600, 700, 800].map(cut => ({ cut })).concat([{}])));
 test("下載：網路卡住不報錯時也會自己接著傳", () => downloadsCompletely([{ cut: 300, stall: true }, {}], s => eq(s[1], "bytes=300-")));
 test("下載：伺服器不支援接續就從頭傳，內容不會重複", () => downloadsCompletely([{ cut: 500 }, { noRange: true }]));
+test("下載：網站不接受指定範圍時，改用一般方式下載", () => downloadsCompletely([{ reject: true }, {}], s => eq(s, ["bytes=0-", ""])));
+test("下載：載到一半斷線好幾秒，連上後接著傳，不丟掉已經收到的", () => downloadsCompletely([{ cut: 700 }, { reject: true }, { reject: true }, {}], s => eq(s[3], "bytes=700-")));
 test("下載：一時連不上會重試", () => downloadsCompletely([{ reject: true }, { status: 503 }, { reject: true }, {}]));
+test("下載：網站壓縮傳送時，用已知的大小算進度（GitHub Pages）", async () => {
+  for (const [size, want] of [[2000, 0.5], [1000, 1], [500, 1], [0, NaN]]) {
+    const srv = fakeServer([{ gzip: true }]), seen = [];
+    try { await downloadWithRetry("x.onnx", p => seen.push(p), { ...fastRetry, size }); } finally { srv.restore(); }
+    assert(Object.is(seen.at(-1), want), `${size}：${seen}`);
+  }
+});
 test("下載：一直連不上才放棄，檔案不存在馬上放棄", async () => {
   for (const [script, calls] of [[Array(9).fill({ reject: true }), 5], [[{ status: 404 }], 1]]) {
     const srv = fakeServer(script);
@@ -1575,6 +1840,18 @@ test("偵測器：高低差變成靜態障礙，連續兩次才警示", () => {
   assert(found[0].distanceM > 0 && found[0].distanceM <= C.STEP_ALERT_DISTANCE_M, `距離 ${found[0].distanceM}`);
   det.confirmStatic(found, 0); eq(det.staticState.get("level").confirmed, false);
   det.confirmStatic(found, 0.7); eq(det.staticState.get("level").confirmed, true);
+});
+test("機車擋在腳前：辨識斷掉一下時，車身不能說成高低差；人在前面照樣報樓梯", () => {
+  const box = [250, 200, 400, 470], run = rawLabel => {
+    const det = new HazardDetector(null, null);
+    det.updateStatic([{ rawLabel, box }], 0, 320, null, false, 640, 480);
+    for (const t of [0.4, 1.1]) det.updateStatic([], t, 320, stepDisparity(stairsDown), true, 640, 480);
+    const early = det.staticHazards.length;
+    for (const t of [1.8, 2.5]) det.updateStatic([], t, 320, stepDisparity(stairsDown), true, 640, 480);
+    return [early, det.staticHazards.length];
+  };
+  eq(run("motorcycle"), [0, 1]);
+  eq(run("person"), [1, 1]);
 });
 test("柱子只在路徑一部分：不算高低差（台階要橫跨整條路）", () => {
   const d = stepDisparity((y, b) => b / 1.2);
@@ -1698,6 +1975,102 @@ test("消融：ABLATE_TRACKER 時改用簡單配對，同一個物體仍是同�
     eq(tr.update([det(300, 0.2)], 0.3).length, 0);   // 低信心框不延續軌跡
   } finally { C.ABLATE_TRACKER = keep; }
 });
+test("速度的標準誤：穩定走過來很小，框亂抖時變大", () => {
+  const walk = noise => A.groundApproach(Array.from({ length: 11 }, (_, i) => [i / 10, 0, 6 - 0.14 * i + (i % 2 ? noise : -noise)]));
+  const good = walk(0), bad = walk(0.3);
+  assert(Math.abs(good.vz + 1.4) < 1e-9 && good.speedSe < 1e-6, `${good.vz} ${good.speedSe}`);
+  assert(bad.speedSe > C.SPEED_MAX_SE_M_S, `${bad.speedSe}`);
+});
+test("名稱由最近幾次辨識投票：偶爾一次認錯不換；判斷用的類別只在車種之間投", () => {
+  const t = new ByteTracker(), at = [100, 100, 220, 180];
+  const see = (rawLabel, i, box = at) => { const d = t.update([{ box, score: 0.7, rawLabel }], i / 10)[0]?.det; return d && [d.rawLabel, d.name]; };
+  eq(["car", "car", "bus", "car"].map((k, i) => see(k, i)).slice(1), [["car", "car"], ["car", "car"], ["car", "car"]]);
+  eq(["bus", "bus", "bus", "bus"].map((k, i) => see(k, 4 + i)).at(-1), ["bus", "bus"]);      // 真的一直是公車就會換
+  eq(see("person", 8), ["person", "bus"]);                                              // 判斷立刻用人，名字先不換
+  eq([9, 10, 11, 12].map(i => see("person", i)).at(-1), ["person", "person"]);
+  eq(see("motorcycle", 13, [170, 100, 240, 180]), ["motorcycle", "motorcycle"]);           // 框差很多：換了東西，名字馬上換
+});
+test("名稱投票：機車偶爾一格被認成障礙物不換；真的一直是障礙物就會換", () => {
+  const t = new ByteTracker(), box = [100, 100, 220, 180];
+  const see = (rawLabel, i) => { const d = t.update([{ box, score: 0.7, rawLabel }], i / 10)[0]?.det; return d && [d.rawLabel, d.name ?? d.rawLabel]; };
+  for (let i = 0; i < 6; i++) see("motorcycle", i);
+  eq(see("chair", 6), ["motorcycle", "motorcycle"]); eq(see("motorcycle", 7), ["motorcycle", "motorcycle"]);
+  eq([8, 9, 10, 11, 12, 13].map(i => see("chair", i)).at(-1), ["chair", "chair"]);
+});
+test("速度可信度：跑得快的容許誤差照比例放寬；舊數字和新量測差太多就不再留著", () => {
+  const g = (vz, speedSe) => ({ vx: 0, vz, speedSe });
+  eq([A.speedTrusted(g(-1.4, 0.14)), A.speedTrusted(g(-1.4, 0.2)), A.speedTrusted(g(-5, 0.3)), A.speedTrusted(g(-5, 0.5)), A.speedTrusted(null)], [true, false, true, false, false]);
+  eq([A.speedStale(g(-5, 0.6), 0.3), A.speedStale(g(-1.5, 0.3), 1.2), A.speedStale(null, 1)], [true, false, false]);   // 起跑了還寫 0.3；差在誤差內；量不到
+  eq([A.speedStale(null, 0.12, 2.1), A.speedStale(null, 1.4, 2.1), A.speedStale(null, null, 2.1)], [true, false, false]);   // 腳出畫面後快撞上
+  const r = { inCollisionZone: true, ttcSec: 0.84, distanceM: 1.81, speedMs: 0.12, heading: "near" }, held = { speedMs: 0.12, heading: "near" };
+  A.dropStaleSpeed({ ...r, inCollisionZone: false }, held); eq(held.speedMs, 0.12);
+  A.dropStaleSpeed({ ...r, groundVector: { trusted: true } }, held); eq(held.speedMs, 0.12);
+  A.dropStaleSpeed(r, held); eq([r.speedMs, held.speedMs, held.heading], [null, null, null]);
+});
+test("框突然變大：跑到面前本來就會變大，不當成框錯；沒在靠近的不放寬", () => {
+  close(A.expectedGrowth(1, 0.5), Math.log(2));                 // 剩 1 秒、過了半秒：距離剩一半，框高兩倍
+  eq([A.expectedGrowth(Infinity, 0.2), A.expectedGrowth(1, 0), A.expectedGrowth(0.1, 0.2)], [0, 0, C.SCALE_JUMP_EXPECT_MAX]);
+});
+test("風險百分比和警報同一個判斷：響的時候一定紅、沒響一定不紅", () => {
+  const p = { proximityLevel: "GREEN", collisionProbability: 100, ttcSec: 1, inCollisionZone: false, hybrid: { p: 0.05 } };
+  eq(riskFromLevel(p), 5);
+  assert(riskFromLevel({ ...p, hybrid: { p: 0.9 } }) < C.PROBABILITY_ORANGE_PCT);      // 綠框的百分比不能高過黃框
+  eq(riskFromLevel({ ...p, inCollisionZone: true }), C.PROBABILITY_RED_PCT);
+  assert(riskFromLevel({ ...p, hybrid: undefined }) < C.PROBABILITY_ORANGE_PCT);   // 沒有 AI 機率（例如柱子）也一樣
+});
+test("行人距離：整個人都看得到時只用框高，不被面積拉近", () => {
+  const h = A.focalPx(640, 480) * 1.7 / 5;
+  close(A.distanceEstimates("person", [300, 100, 340, 100 + h], 0.05, 0.6, 640, 480)[0], 5);
+});
+test("騎士：人壓在機車上算騎車，站在機車旁、後面有車都不算", () => {
+  const bike = [{ rawLabel: "motorcycle", box: [100, 200, 160, 300] }];
+  eq(A.rideOn([100, 120, 155, 290], bike), "motorcycle");
+  eq(A.rideOn([170, 120, 220, 300], bike), null);          // 站在旁邊
+  eq(A.rideOn([100, 120, 155, 400], bike), null);          // 站在車前面：腳比車輪低很多
+});
+test("騎士：持續壓在車上才改名，走過停著的車不改；沒看到車後先記住 3 秒", () => {
+  const D = new HazardDetector({}, null), bike = [{ rawLabel: "bicycle", box: [100, 200, 160, 300] }];
+  const on = { trackId: 1, box: [100, 120, 155, 290] }, off = { trackId: 2, box: [100, 120, 155, 290] };
+  eq(D.riderLabel(on, bike, 0), "行人");
+  D.riderLabel(on, bike, 0.2);
+  eq(D.riderLabel(on, bike, 0.4), "腳踏車");
+  eq(D.riderLabel(on, [], 3.0), "腳踏車");
+  const asBike = (label, t) => { const d = { ...on, rawLabel: "motorcycle", label }; D.keepRiderName(d, t); return d.label; };
+  eq([asBike("行人", 3.1), asBike("汽車", 3.1), asBike("行人", 9)], ["腳踏車", "汽車", "行人"], "YOLO 改看成車子那一格，名字不能跳回行人");
+  eq(D.riderLabel(on, [], 3.6), "行人");
+  for (let i = 0; i < 6; i++) D.riderLabel(off, [], i * 0.1);
+  for (let i = 6; i < 9; i++) eq(D.riderLabel(off, bike, i * 0.1), "行人");
+});
+test("預計路線：超出畫面就停在邊緣，畫面內的不變", () => {
+  const inside = [[100, 300], [110, 400]];
+  eq(clipRoad(inside, 360, 640), inside);
+  const cut = clipRoad([[100, 500], [100, 700], [100, 900]], 360, 640);
+  assert(cut.length === 2 && Math.abs(cut[1][1] - 626) < 0.5, `${cut}`);
+});
+test("預測箭頭：終點是照地面速度走 1 秒後腳在畫面的位置；量不到速度就不畫", () => {
+  const f = 545, H = C.CLASS_REAL_HEIGHT_CM.person / 100, cam = C.CAMERA_HEIGHT_CM / 100, hz = 320;
+  const at = (x, z) => [180 + f * x / z, hz + f * cam / z];              // 針孔模型：地面上的點在畫面哪裡
+  const x = 0.5, z = 5, vx = -0.3, vz = -1.4, [u, v] = at(x, z), h = f * H / z;
+  const tr = { rawLabel: "person", box: [u - 20, v - h, u + 20, v], groundVector: { x, z, vx, vz } };
+  const want = at(x + vx, z + vz), got = groundArrowEnd(tr);
+  assert(Math.hypot(got[0] - want[0], got[1] - want[1]) < 1e-6, `${got} ${want}`);
+  eq(groundArrowEnd({ ...tr, groundVector: null }), null);
+  eq(groundArrowEnd({ ...tr, groundVector: { x, z, vx: 0.1, vz: 0 } }), null);
+});
+test("速度用每秒幾公尺：最快的物體看公尺數，不看畫面變大的比例；量不到時不猜", () => {
+  const p = { rawLabel: "person", label: "行人", speedLevel: "medium", speedPctS: 60, collisionProbability: 10, ttcSec: Infinity };
+  eq(speedDescription({ ...p, speedMs: 1.42 }), "1.4 m/s");
+  eq(speedDescription({ ...p, speedMs: 2.31, heading: "cross" }), "2.3 m/s（橫越）");
+  eq(speedDescription(p), "速度測量中");
+  eq(speedDescription({ ...p, speedMs: 1.42, heading: "near" }), "1.4 m/s（靠近）");
+  eq(frameSummary([{ ...p, distanceM: 7.7, occupancyRatio: 0.3 }, { ...p, label: "汽車", rawLabel: "car", distanceM: 1.4, occupancyRatio: 0.1 }]).nearest.label, "汽車", "最近距離要算車");
+  eq([undefined, false].map(onCourse => frameSummary([{ ...p, distanceM: 1.2, proximityLevel: "RED", onCourse }]).nearest.level), ["DANGER", "SAFE"], "距離表的顏色要和框一樣");
+  eq(frameSummary([{ ...p, isPredicted: true }]).nearest, null, "暫留的人畫面上沒有框，儀表不能寫");
+  const f = frameSummary([{ ...p, speedMs: 1.3, speedPctS: 90 }, { ...p, label: "機車", rawLabel: "motorcycle", speedMs: 5, speedPctS: 20 }]).fastest;
+  eq([f.label, f.ms], ["機車", 5]);
+  eq(frameSummary([p]).fastest.ms, null);
+  eq([true, false].map(inCollisionZone => frameSummary([{ ...p, ttcSec: 0.5, inCollisionZone }]).highest.ttc), [0.5, null]);   // 判斷不會撞上就不寫幾秒
+});
 test("椅子等障礙物不說速度快，也不算最快的物體", () => {
   const chair = { rawLabel: "chair", label: "障礙物", speedLevel: "fast", speedPctS: 90, collisionProbability: 10, ttcSec: Infinity };
   eq(speedDescription(chair), "你正在靠近");
@@ -1706,6 +2079,49 @@ test("椅子等障礙物不說速度快，也不算最快的物體", () => {
   const bike = { ...chair, rawLabel: "bicycle", label: "腳踏車", speedPctS: 40 };
   eq(frameSummary([chair, bike]).fastest.label, "腳踏車");
 });
+test("腳出畫面後的距離：取面積法和頭頂法的平均；腳貼近下緣但還看得到就直接用框高；側邊也被切時照算；這一幀沒有新位置時不動；和上一格平均", () => {
+  const go = (q, o = {}, cutM = new Map()) => { const r = { ...track({ distanceM: 1.4, box: [100, 50, 250, 640] }), truncated: ["bottom"], ...o }; HybridJudge.prototype.cutDistance.call({ ground: new Map([[1, { pts: [q] }]]), cutM }, r, 5); return r.distanceM; };
+  close(go({ t: 5, Z: 2, far: 2.2, cut: true }), 1.7);
+  close(go({ t: 5, Z: 39, far: 2.2, cut: true }), 1.8);          // 頭頂在地平線附近：頭頂法爆掉，不能比畫面下緣的地面遠
+  close(go({ t: 5, Z: 2, cut: false }), 2);
+  eq([go({ t: 5, Z: 2, far: 2.2, cut: true }, { truncated: ["bottom", "left"] }), go({ t: 4.8, Z: 2, cut: true }), go({ t: 5, Z: 2, far: 2.2, cut: true }, { rawLabel: "car" })], [1.7, 1.4, 1.4]);
+  const q = { t: 5, Z: 2, far: 2.2, cut: true }, last = t => new Map([[1, { t, d: 2.3 }]]);
+  close(go(q, { speedMs: 1, heading: "near" }, last(4.8)), 1.9);    // 上一格 2.3 公尺、走近 0.2 公尺 → 2.1，和這格的 1.7 平均
+  close(go(q, { speedMs: 1, heading: "near" }, last(4)), 1.7);      // 隔太久就不管上一格
+});
+test("貼邊經過後單獨一格的「會撞上」不算，連續兩次就算", () => {
+  const me = { K: {}, besideAt: new Map(), cutDistance() {} };
+  const hit = (now, beside) => {
+    const r = { ...track({}), inCollisionZone: true }; me.update = () => new Map([[r.trackId, { p: null, beside }]]);
+    return HybridJudge.prototype.apply.call(me, [r], now)[0].inCollisionZone;
+  };
+  eq([hit(1, false), hit(1.2, true), hit(1.37, false), hit(1.53, false)], [true, false, false, true]);
+});
+test("跟在別人後面走：聲音停了，框也從危險退回注意；快撞上時照樣是停", () => {
+  const e = new AlertEngine(0), near = () => ({ ...track({ proximityLevel: "RED", distanceM: 1.4, ageSec: 9, collisionProbability: 60 }), hybrid: { steady: true } });
+  let u, tr; for (let i = 0; i <= 40; i++) u = e.update([tr = near()], i / 10, false);
+  assert(!u.beep); eq(alertLevelOf(tr), "NOTICE"); assert(tr.collisionProbability < C.PROBABILITY_RED_PCT);
+  eq(alertLevelOf(near()), "DANGER"); eq(alertLevelOf({ ...tr, inCollisionZone: true, ttcSec: 1 }), "STOP");
+});
+test("跟著走的人停下來或切到面前：距離一下子變近，要重新響", () => {
+  const e = new AlertEngine(0), at = d => ({ ...track({ proximityLevel: "RED", distanceM: d, ageSec: 9 }), hybrid: { steady: true } });
+  let u; for (let i = 0; i <= 40; i++) u = e.update([at(1.4 + 0.1 * (i % 2))], i / 10, false);
+  assert(!u.beep, "正常的前後晃動不能響");
+  for (let i = 41; i <= 48; i++) u = e.update([at(1.4 - 0.07 * (i - 40))], i / 10, false);
+  assert(u.beep);
+});
+test("畫面文字與箭頭：站著不畫箭頭、量不到不寫、字不疊字", () => {
+  const p = { ...track({ distanceM: 2.04, ageSec: 2 }), speedMs: 1.3, heading: "near" };
+  assert(arrowReady(p)); assert(!arrowReady({ ...p, speedMs: 0.2 })); assert(!arrowReady({ ...p, speedMs: null })); assert(!arrowReady({ ...p, ageSec: 0.5 })); assert(!arrowReady({ ...p, rawLabel: "car" })); assert(arrowReady({ ...p, rawLabel: "car", speedMs: 5 }));
+  eq(boxText({ ...p, inCollisionZone: true, ttcSec: 1.9, collisionProbability: 85 }), ["行人 2.0 公尺", "1.3 m/s（靠近） · 風險 85% · 約 1.9 秒後撞上"]);
+  eq(boxText({ ...p, speedMs: null, ttcSec: 2 }), ["行人 2.0 公尺", ""]);
+  eq(boxText({ ...p, inCollisionZone: true, ttcSec: 7.7 })[1].includes("撞上"), false);
+  const taken = [[0, 100, 100, 140]];
+  eq(freeSpot(taken, 50, 100, 80, 40, 360, 640), [50, 60]);
+  eq(freeSpot(taken, 200, 100, 80, 40, 360, 640), [200, 100]);
+  eq(freeSpot([[0, 0, 360, 640]], 50, 100, 80, 40, 360, 640), null);
+});
+
 test("行人號誌：小綠人上面有倒數數字才算，只有一團綠點不算", () => {
   const w = 320, h = 240;
   const frame = () => { const d = new Uint8ClampedArray(w * h * 4); for (let i = 0; i < d.length; i += 4) { d[i] = d[i + 1] = d[i + 2] = 40; d[i + 3] = 255; } return d; };
@@ -1721,6 +2137,12 @@ test("行人號誌：小綠人上面有倒數數字才算，只有一團綠點�
   const cues = new SceneCues(), said = [];
   for (let i = 0; i < 10; i++) said.push(...cues.update({ signals: [], rgba: both, crosswalk: false, w, h, pathCenterX: w / 2, now: i * 0.1 }));
   eq(said.map(s => s.text), [C.SIGNAL_TEXT.ped_green]);
+  // 小綠人不見了（轉紅或轉開鏡頭）：兩秒後說一次；被警報擋掉就再說一次；之後不重複
+  let t = 1; const gone = sec => { const out = []; for (const end = t + sec; t < end; t += 0.1) out.push(...cues.update({ signals: [], rgba: frame(), crosswalk: false, w, h, pathCenterX: w / 2, now: t })); return out; };
+  eq(gone(1.5), []);
+  const lost = gone(2); eq(lost.map(s => s.text), [C.PED_GREEN_LOST_TEXT]);
+  cues.unsaid(lost); eq(gone(0.5).map(s => s.text), [C.PED_GREEN_LOST_TEXT]);
+  eq(gone(15), []);
 });
 test("高低差的語音", () => {
   const e = new AlertEngine();
@@ -1786,6 +2208,15 @@ test("燈號：連續看到才說，改變時馬上說，不重複", () => {
   said.length = 0;
   for (let i = 0; i < 10; i++, t += 0.1) said.push(...cues.update({ signals: sig, rgba: green, w: 320, h: 240, pathCenterX: 160, now: t }));
   eq(said.map(s => s.text), ["前方綠燈"]);
+  // 被警報擋掉、沒真的念出來的燈號，要能再念一次；燈已經變了就不能補念舊的
+  const show = rgba => cues.update({ signals: sig, rgba, w: 320, h: 240, pathCenterX: 160, now: t += 0.1 }).map(s => s.text);
+  cues.unsaid(said);
+  eq(show(green), ["前方綠燈"]);
+  eq(show(green), []);
+  // 剛好到了重念的時間、但這一格已經轉紅：前幾格的綠燈票還是多數，也不能念「綠燈」
+  t += C.SIGNAL_REPEAT_SEC;
+  eq(show(red), []);
+  eq([show(red), show(red), show(red)].flat(), ["前方紅燈"]);
   // 旁邊路口的燈不算
   const side = new SceneCues(); said.length = 0;
   for (let i = 0; i < 10; i++) said.push(...side.update({ signals: [{ box: [290, 10, 310, 60], score: 0.8 }], rgba: red, w: 320, h: 240, pathCenterX: 160, now: i / 10 }));
@@ -1848,9 +2279,66 @@ test("語音：第一個人的「停」正在念、別句在排隊時，第二�
     a.say("危險，左前方", C.SPEECH_PRIORITY.ttc);     // 排在後面
     a.say("停", C.SPEECH_PRIORITY.urgent);            // 第二個人
     eq(spoken.filter(x => x === "停").length, 2, JSON.stringify(spoken));
+    // 排隊的「危險」剛輪到、onstart 還沒來：這時的「停」要直接打斷它，不能排在後面等一整句
+    fake.cancel(); spoken.length = 0;
+    const c = new AudioOutput();
+    c.say("停", C.SPEECH_PRIORITY.urgent);
+    c.say("危險，右前方行人", C.SPEECH_PRIORITY.ttc);
+    fake.pending = false;                             // 第一句念完，第二句成為目前這句，但還沒出聲
+    c.say("停", C.SPEECH_PRIORITY.urgent);
+    eq(spoken.slice(-2).join("|"), "<cancel>|停", JSON.stringify(spoken));
+    fake.cancel(); spoken.length = 0;
     const b = new AudioOutput();
     b.say("前方紅燈", C.SPEECH_PRIORITY.scene);
     assert(!b.alarmSpeaking(), "路口提示不能讓警報規則以為警報還在念");
+  } finally {
+    if (desc) Object.defineProperty(window, "speechSynthesis", desc); else delete window.speechSynthesis;
+  }
+});
+test("語音：電量、鏡頭被擋住等提醒念到一半被警報打斷，安靜後補念一次，念完就不再重複", async () => {
+  const spoken = [], fake = { speaking: false, pending: false, cancel() { fake.speaking = false; }, speak(u) { fake.speaking = true; fake.u = u; spoken.push(u.text); }, getVoices: () => [] };
+  const desc = Object.getOwnPropertyDescriptor(window, "speechSynthesis"), wait = ms => new Promise(ok => setTimeout(ok, ms));
+  Object.defineProperty(window, "speechSynthesis", { value: fake, configurable: true });
+  try {
+    const a = new AudioOutput(); a.running = true;
+    a.sayUntilHeard("電量剩 5", 1, true);
+    a.say("停", C.SPEECH_PRIORITY.urgent);            // 打斷
+    fake.speaking = false; fake.u.onend();
+    await wait(1200);
+    eq(spoken.join("|"), "電量剩 5|停|電量剩 5");
+    fake.speaking = false; fake.u.onend();
+    await wait(1200);
+    eq(spoken.length, 3, "念完了就不再念");
+  } finally {
+    if (desc) Object.defineProperty(window, "speechSynthesis", desc); else delete window.speechSynthesis;
+  }
+});
+test("改版：index.html 的版本號和 sw.js 一致，每個程式檔都有列到", async () => {
+  const text = async f => (await fetch(f)).text(), sw = await text("../sw.js"), html = await text("../index.html");
+  const v = sw.match(/VERSION = (\d+)/)[1], map = JSON.parse(html.match(/<script type="importmap">(.*?)<\/script>/)[1]).imports;
+  const names = JSON.parse(sw.match(/\.\.\.(\[[^\]]*\])/)[1]).sort();
+  eq(Object.keys(map).sort(), names.map(n => `./js/${n}.js`).sort(), "sw.js 和 importmap 的檔案要一樣");
+  for (const n of names) eq(map[`./js/${n}.js`], `./js/${n}.js?v=${v}`);
+  assert(html.includes(`src="./js/app.js?v=${v}"`), "app.js 的版本號");
+  for (const n of names) for (const m of (await text(`../js/${n}.js`)).matchAll(/(?:from |import\()"\.\/([\w-]+)\.js"/g)) assert(names.includes(m[1]), `${m[1]}.js 沒有列在 sw.js`);
+});
+test("語音：開始時的重要提醒被警報打斷後，安靜下來要補念", async () => {
+  const spoken = [], fake = { speaking: false, pending: false, cancel() { fake.speaking = false; }, speak(u) { fake.speaking = true; fake.u = u; spoken.push(u.text); }, getVoices: () => [] };
+  const end = () => { fake.speaking = false; fake.u.onend(); };
+  const desc = Object.getOwnPropertyDescriptor(window, "speechSynthesis");
+  Object.defineProperty(window, "speechSynthesis", { value: fake, configurable: true });
+  try {
+    const a = new AudioOutput();
+    a.speakSteps(["準備好了", "AI 判斷沒有載入"], true);
+    a.say("停", C.SPEECH_PRIORITY.urgent);
+    await new Promise(ok => setTimeout(ok, 700));
+    eq(spoken.join("|"), "準備好了|停", "警報還在念，不能插話");
+    end();
+    await new Promise(ok => setTimeout(ok, 700));
+    eq(spoken.join("|"), "準備好了|停|AI 判斷沒有載入");
+    end();
+    await new Promise(ok => setTimeout(ok, 700));
+    eq(spoken.length, 3, "念完就不再重複");
   } finally {
     if (desc) Object.defineProperty(window, "speechSynthesis", desc); else delete window.speechSynthesis;
   }
@@ -1884,13 +2372,13 @@ test("實測紀錄：警報與效能取樣記下鏡頭俯仰角，沒有感測�
   const log = new FieldLog(memoryStorage());
   log.start();
   log.alert("停", "停", null, 10, -3.14);
-  log.perf({ fps: 10, ms: 90, yolo: "wasm", depth: false, pitch: 2.06 });
+  log.perf({ fps: 10, ms: 90, yolo: "wasm", depth: false, pitch: 2.06, focal: 612.4 });
   log.perf({ fps: 10, ms: 90, yolo: "wasm", depth: false });
   const lines = log.csv().split("\r\n");
-  assert(lines[0].endsWith(",深度模型,鏡頭俯仰度,AI碰撞機率,觸發關卡,判斷方式"), lines[0]);
+  assert(lines[0].endsWith(",深度模型,鏡頭俯仰度,AI碰撞機率,觸發關卡,判斷方式,量到的焦距"), lines[0]);
   assert(lines.some(l => l.includes(",警報,停,停,") && l.includes(",-3.1,")), lines.join("\n"));
-  assert(lines.some(l => l.includes(",wasm,關,2.1,")), lines.join("\n"));
-  assert(lines.some(l => l.endsWith(",wasm,關,,,,")), "沒有俯仰角時該欄留空");
+  assert(lines.some(l => l.endsWith(",wasm,關,2.1,,,,612")), lines.join("\n"));
+  assert(lines.some(l => l.endsWith(",wasm,關,,,,,")), "沒有俯仰角時該欄留空");
 });
 test("實測紀錄（Heard It Come）：警報記下混合系統的 AI 碰撞機率、觸發關卡與判斷方式", () => {
   const log = new FieldLog(memoryStorage());
@@ -1902,14 +2390,58 @@ test("實測紀錄（Heard It Come）：警報記下混合系統的 AI 碰撞機
   assert(csv.includes(",,,純數學"), csv);
 });
 
-export async function run(log, withModel) {
+test("預計路線從腳下開始：平均地平線不準時，用這一格的腳對齊", () => {
+  const at = foot => HybridJudge.prototype.pathOnScreen.call({ ground: new Map([[1, { hz: [{ y: 200 }] }]]) }, 1, { now: [0, 4], path: [[0, 2]] }, 360, 528, 1.35, 320, 0, foot);
+  eq(at(499)[0][1], 499); assert(Math.abs(at(499)[1][1] - at(499)[0][1] - 528 * 1.35 / 4) < 1e-9);
+  assert(Math.abs(at(null)[0][1] - (200 + 528 * 1.35 / 4)) < 1e-9);      // 腳出畫面：照舊用平均地平線
+});
+
+test("車子衝過來：很快又會貼身過才算；隔壁車道、停著的車、人不算", () => {
+  const rush = (label, ttc, landing, nowX, Z) => HybridJudge.prototype.rushing(label, [1 / ttc, landing, 0, 0, nowX, 0], Z);
+  assert(rush("motorcycle", 0.6, 0.75, 0.63, 7.8));
+  eq([rush("car", 1.4, 1.26, 2.0, 11.7), rush("motorcycle", 1.4, 0, 0.3, 2), rush("person", 0.6, 0, 0, 7.8), rush("car", 2.2, 0, 0, 20)], [false, false, false, false]);
+});
+test("橫著踏進我的路：前後距離沒變也不算站著不動", () => {
+  const P = HybridJudge.prototype, K = { RECENT_SEC: 0.5, STEADY_SEC: 2, MIN_PTS: 3, ENTER_V: 0.5, ENTER_X: 0.35, HEIGHT_M: { person: 1.7 } }, f = 545, Z = 1.8;
+  const motion = X => {          // X(t)：離中線幾公尺；前後一直是 1.8 公尺、全身看得到
+    const win = [...Array(13)].map((_, i) => { const t = i / 6, c = 180 + X(t) * f / Z; return { t, x1: c - 75, x2: c + 75, y1: 100, y2: 100 + f * 1.7 / Z }; });
+    return P.recentMotion.call({ K, approach: P.approach }, win, win.map(() => true), 360, f, 1.7, 320, 0.35);
+  };
+  eq(motion(t => 2.2 - 0.8 * t), [null, 0, null], "從右邊踏進來");
+  eq(motion(t => -2.2 + 0.8 * t), [null, 0, null], "從左邊踏進來");
+  // 頭被切掉、框頂從頭變成肩膀：一下子「退後」好幾公尺，不能當成站著不動
+  const cut = [...Array(7)].map((_, i) => ({ t: i / 12, x1: 283, x2: 400, y1: 164 + 20 * i, y2: 639 }));
+  eq(P.recentMotion.call({ K, approach: P.approach }, cut, cut.map(() => false), 360, f, 1.7, 320, 0.35), [null, 0, null]);
+  const still = v => v[0] != null && Math.abs(v[0]) < 0.01;
+  assert(still(motion(() => 0.9)), "站在旁邊"); assert(still(motion(t => 0.5 + 0.8 * t)), "往外走開"); assert(still(motion(t => 0.2 * Math.sin(3 * t))), "在正前方左右晃");
+});
+
+test("突然出現：慢的手機（每秒 3 格）連續兩格也算；中間斷很久不算", () => {
+  const P = HybridJudge.prototype, K = { EDGE: 2, YOUNG_SEC: 0.6, HEIGHT_M: { person: 1.7 } }, row = { x1: 60, y1: 0, x2: 320, y2: 639 };
+  const second = dt => P.popsIn.call({ K, bornAt: new Map([[1, 5 - Math.min(dt, 0.5)]]), popAt: 5 - dt, gapSec: dt, span: P.span }, 1, [row], 5, 360, 640, 528, 1.35, 320);
+  eq([0.1, 0.2, 0.33, 0.8].map(second), [true, true, true, false]);
+  eq([0.1, 0.17, 0.2].map(gapSec => P.span.call({ gapSec }, 0.45, 2)), [0.45, 0.45, 0.45]);      // 每秒 5 格以上和以前完全相同
+});
+
+test("落點算上車身寬度：廂型車的中心在旁邊 0.75 m，車身已經擋在面前；人在旁邊 0.75 m 不算", () => {
+  // 從 5 公尺走近、中心一直在旁邊 xM 公尺；每 0.2 秒一格，整個框都看得到或左邊被切掉
+  const win = (xM, widthM, heightM, cut) => [0, 1, 2, 3, 4].map(i => {
+    const k = 528 / (5 - i * 0.25), x = xM * k, wPx = widthM * k, half = wPx / 2, h = heightM * k;
+    return cut ? [i * 0.2, x + half - 40, 0, h, 80, 99, true, false, false, x, false, half] : [i * 0.2, x, 0, h, wPx, 99, false, false, false, null, false, null];
+  });
+  const hit = (label, ...a) => A.scaleInvariantLanding(win(...a), 0, label, 2.2).hit;
+  eq([hit("car", -0.75, 1.7, 1.5, false), hit("car", -0.75, 1.7, 1.5, true), hit("person", -0.75, 0.5, 1.7, false), hit("car", -1.0, 1.7, 1.5, false)], [true, true, false, false], "最後一個是路邊停車：車身沒有蓋住正前方");
+});
+
+// part＝[第幾份, 共幾份]：慢的電腦可以分開同時跑
+export async function run(log, withModel, [part, parts] = [0, 1]) {
   let failed = 0;
-  for (const [name, fn] of tests) {
+  for (const [name, fn] of tests.filter((_, i) => i % parts === part)) {
     try { await fn(); log(`PASS ${name}`); } catch (e) { failed++; log(`FAIL ${name}：${e.message}`); }
   }
   if (withModel) {
     try { await modelTests(log); log("PASS 真實模型整合測試"); } catch (e) { failed++; log(`FAIL 真實模型整合測試：${e.message}`); }
   }
-  log(`共 ${tests.length + (withModel ? 1 : 0)} 項，失敗 ${failed} 項`);
+  log(`共 ${tests.filter((_, i) => i % parts === part).length + (withModel ? 1 : 0)} 項，失敗 ${failed} 項`);
   return failed;
 }

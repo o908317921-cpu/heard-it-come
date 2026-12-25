@@ -104,11 +104,6 @@ export function classifyProximity(occupancyRatio, prevLevel = null, scale = 1.0)
   return "GREEN";
 }
 
-// 行人用「走路/小跑/跑步」，其他類別用「慢速/中速/快速」
-export function speedLevelText(label, level) {
-  if (label === C.TARGET_CLASSES.person) return C.PERSON_SPEED_LEVEL_TEXT[level];
-  return C.SPEED_LEVEL_TEXT[level];
-}
 
 // 對一組 (時間, 數值) 做線性回歸，回傳斜率；比前後兩幀相減更抗雜訊
 export function linearSlope(times, values) {
@@ -264,9 +259,10 @@ export function scaleInvariantLanding(win, xShift, rawLabel, ttc, wasHit = false
   // 被側邊切到的框：有推回的中心（第 10 欄）就用它
   const sideOk = p => !p[6] || (C.SI_SIDE_CUT_CORRECT && p[9] != null);
   const cx = p => (p[6] ? p[9] : p[1]);
-  let pts = win.filter(p => sideOk(p) && !p[7] && !p[8]).map(p => [p[0], (cx(p) + xShift) / p[3]]), scaleM = heightCm / 100;
+  const half = p => (p[6] && p[11] != null ? p[11] : p[4] / 2);      // 車身的一半寬（像素）；被側邊切到時是推估的整台寬
+  let pts = win.filter(p => sideOk(p) && !p[7] && !p[8]).map(p => [p[0], (cx(p) + xShift) / p[3], half(p) / p[3]]), scaleM = heightCm / 100;
   if (pts.length < C.TRAJECTORY_MIN_FRAMES && heightCm > C.CAMERA_HEIGHT_CM) {
-    pts = win.filter(p => sideOk(p) && !p[8] && p[5] >= C.TOP_SCALE_MIN_PX * focalScale()).map(p => [p[0], (cx(p) + xShift) / p[5]]);
+    pts = win.filter(p => sideOk(p) && !p[8] && p[5] >= C.TOP_SCALE_MIN_PX * focalScale()).map(p => [p[0], (cx(p) + xShift) / p[5], half(p) / p[5]]);
     scaleM = (heightCm - C.CAMERA_HEIGHT_CM) / 100;
   }
   if (pts.length < C.TRAJECTORY_MIN_FRAMES) return null;
@@ -278,7 +274,11 @@ export function scaleInvariantLanding(win, xShift, rawLabel, ttc, wasHit = false
   const slope = median(slopes), last = pts[pts.length - 1][0];
   const now = median(pts.map(([t, r]) => r + slope * (last - t)));
   const xAtContactM = (now + shrinkSlope(pts, slope, now, last) * ttc) * scaleM;
-  const radius = hitRadiusM(ttc) * (wasHit ? C.HIT_RELEASE_SCALE : 1);
+  // 落點是車的「中心」：車比人寬，中心在旁邊 0.75 m 的廂型車，車身已經擋在正前方。和腳底向量同一條規則（detector.js 的 halfWidthM）。
+  // 只在車身現在就蓋住正前方時才加：車有長度，從路邊停車旁走過時靠中線那一邊會看起來比實際近，一律加的話會一直響（129 號多 4 段）
+  const [, x, halfNow] = pts[pts.length - 1];
+  const wider = rawLabel === "person" || Math.abs(x) >= halfNow ? 0 : Math.max(0, median(pts.map(p => p[2])) * scaleM - C.HIT_RADIUS_BODY_M);
+  const radius = (hitRadiusM(ttc) + wider) * (wasHit ? C.HIT_RELEASE_SCALE : 1);
   return { xAtContactM, hit: Math.abs(xAtContactM) <= radius };
 }
 
@@ -315,6 +315,43 @@ export function trajectoryOnCourse(footX, objectWidth, frameWidth, relativeVx, t
 }
 
 // ============================================================
+// 這次量到的速度可不可信；held：目前畫面上留著的舊速度，和新的量測差超過兩倍誤差就是過時了
+export function speedTrusted(g) { return !!g && g.speedSe <= Math.max(C.SPEED_MAX_SE_M_S, C.SPEED_MAX_SE_SHARE * Math.hypot(g.vx, g.vz)); }
+// closing：快撞上時「距離 ÷ 剩餘秒數」推出的速度。腳出畫面後量不到地面速度，只剩它能說舊速度過時（實例：剩 0.8 秒、1.8 公尺卻還寫 0.1 m/s）
+export function speedStale(g, held, closing = 0) {
+  if (held == null) return false;
+  return (!!g && Math.abs(Math.hypot(g.vx, g.vz) - held) > 2 * g.speedSe) || closing > Math.max(C.SPEED_STALE_RATIO * held, C.SPEED_FAST_M_S / 2);
+}
+
+// AI 判定會撞上之後才知道要不要用上面的 closing；這一格有可信的新量測就不動。track 裡留的也清掉，下一格才不會又跑回來
+export function dropStaleSpeed(r, track) {
+  if (!r.inCollisionZone || r.groundVector?.trusted || !(r.ttcSec > 0) || !speedStale(null, r.speedMs, r.distanceM / r.ttcSec)) return;
+  for (const o of [r, track]) if (o) o.speedMs = o.heading = null;
+}
+
+// 已經在靠近的物體，過 dt 秒後框高本來就會變大多少（取 ln）：剩 ttc 秒撞上，大小和剩下的時間成反比。
+// 「框突然變大」要跟這個比，不然跑到面前的人每一格都像框錯了。沒在靠近就是 0
+export function expectedGrowth(ttc, dt, cap = C.SCALE_JUMP_EXPECT_MAX) {
+  if (!Number.isFinite(ttc) || dt <= 0) return 0;
+  return Math.min(cap, dt >= ttc ? cap : -Math.log(1 - dt / ttc));
+}
+
+// 這個人是不是騎在兩輪車上：左右重疊過半、車在人的下半部、人的腳沒有比車輪低。回傳那台車的類別，不是就回傳 null
+export function rideOn([x1, y1, x2, y2], bikes) {
+  const h = y2 - y1;
+  for (const { box: b, rawLabel } of bikes) {
+    const overlap = (Math.min(x2, b[2]) - Math.max(x1, b[0])) / Math.max(Math.min(x2 - x1, b[2] - b[0]), 1);
+    if (overlap > 0.6 && Math.min(y2, b[3]) - Math.max(y1, b[1]) > 0.15 * h
+        && (b[1] + b[3]) / 2 > (y1 + y2) / 2 && y2 <= b[3] + 0.08 * h) return rawLabel;
+  }
+  return null;
+}
+
+// 放大再看時車看得很清楚，要多檢查：車底比人的腳低很多，是停在人前面的車，不是騎著的
+export function rideOnZoom(box, bikes) {
+  return rideOn(box, bikes.filter(b => b.box[3] <= box[3] + C.RIDER_ZOOM_DROP * (box[3] - box[1])));
+}
+
 // 腳底向量：落地點換算到地面，在地面上看對方是不是朝使用者走來
 // ============================================================
 // 畫面上直線外推看不出斜向走來的人：會撞上的人方位固定，在畫面上的左右位置幾乎不動，
@@ -352,7 +389,15 @@ export function groundApproach(samples, now = null) {
     return [mean(values) + slope * (at - mean(ts)), slope];   // 用回歸線上「現在」的位置，比單一幀穩定
   };
   const [x, vx] = fit(samples.map(s => s[1])), [z, vz] = fit(samples.map(s => s[2]));
-  const out = { x, z, vx, vz, ttc: Infinity, missM: Infinity, missX: x };
+  // 速度的標準誤（公尺／秒）：點離回歸線愈散、時間愈短，這個速度就愈不可信。人剛起步或框在抖時會變大
+  const tMean = ts.reduce((a, b) => a + b, 0) / n;
+  let rss = 0, stt = 0;
+  for (const [t, sx, sz] of samples) {
+    rss += (sx - x - vx * (t - at)) ** 2 + (sz - z - vz * (t - at)) ** 2;
+    stt += (t - tMean) ** 2;
+  }
+  const speedSe = Math.sqrt(rss / Math.max(n - 2, 1) / stt);
+  const out = { x, z, vx, vz, speedSe, ttc: Infinity, missM: Infinity, missX: x };
   const speedSq = vx * vx + vz * vz;
   if (speedSq < C.GROUND_MIN_SPEED_M_S ** 2) return out;
   const t = -(x * vx + z * vz) / speedSq;
@@ -465,8 +510,11 @@ export function distanceEstimates(rawLabel, box, occupancyRatio, maskFill, frame
   const pinholeM = cutVertically || occluded ? Infinity : pinholeDistanceM(rawLabel, box[3] - box[1], frameWidth, frameHeight);
   const agrees = Number.isFinite(pinholeM) && Number.isFinite(depthM) && depthM > 0
     && Math.max(pinholeM, depthM) / Math.min(pinholeM, depthM) <= C.DISTANCE_AGREE_RATIO;
+  // 整個人都看得到時不用面積：地磚實測面積換算的公尺數拉低約 15%，框高單獨用誤差約 2%（程式/dist_check.py）。
+  // 汽車、卡車也一樣：拿同一格的行人當尺，混面積會少報約兩成，只用框高中位差 3%（程式/vehicle_dist.py，27 台）。機車混面積反而較準，照舊
+  const heightOnly = ["person", "car", "truck"].includes(rawLabel) && Number.isFinite(pinholeM) && !sides.size;
   let fused = fuseDistance([
-    [ratioDistanceM(occupancyRatio, scale), ratioW],
+    [ratioDistanceM(occupancyRatio, scale), heightOnly ? 0 : ratioW],
     [pinholeDistanceM(rawLabel, box[3] - box[1], frameWidth, frameHeight), cutVertically ? 0 : C.FUSION_WEIGHT_PINHOLE],
     [depthM, cutVertically ? 0 : C.FUSION_WEIGHT_DEPTH],
   ]);
@@ -552,6 +600,11 @@ export function findDepthHazards(disparity, pathCenterX, pathRatio = C.COLLISION
     }
     return [hazard];
   }
+  // 牆或櫃子貼在面前時，畫面最下面也是它，跟自己比不會比較近；改看地面有沒有往前延伸（正常路面越往上越遠）
+  const y0 = Math.floor(h * 0.6), y1 = Math.floor(h * 0.7), mid = [];
+  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) if (!exclude || !exclude[y * w + x]) mid.push(data[y * w + x]);
+  if (mid.length > (y1 - y0) * (x1 - x0) * 0.5 && median(mid) >= groundDisp * C.STATIC_FILL_RATIO)
+    return [{ kind: "obstacle", distanceM: Math.min(alertDistanceM, groundM), box: [x0, y0, x1, h], centerX: (x0 + x1) / 2, coverage: 1 }];
   if (found.upper) return [{ ...found.upper, kind: "overhead" }];
   return [];
 }
@@ -571,18 +624,6 @@ export function beepLevel(distanceM, imminent = false) {
 export function beepPattern(level) {
   const [on, off] = C.BEEP_RHYTHM[level];
   return [C.BEEP_FREQ_HZ, on, off];
-}
-
-// 把像素/秒速度向量轉成固定長度箭頭
-export function motionArrowEndpoint(ox, oy, vx, vy, fallbackPoint, length = C.MOTION_ARROW_LENGTH) {
-  let speed = Math.hypot(vx, vy);
-  if (speed < 1) {
-    const dx = fallbackPoint[0] - ox, dy = fallbackPoint[1] - oy;
-    const fallbackSpeed = Math.hypot(dx, dy);
-    if (fallbackSpeed < 1) return [Math.trunc(ox), Math.trunc(oy)];
-    vx = dx; vy = dy; speed = fallbackSpeed;
-  }
-  return [Math.trunc(ox + vx / speed * length), Math.trunc(oy + vy / speed * length)];
 }
 
 // 框貼著 side（"left"/"right"）邊時，沒被切的內側邊是不是正往畫面外移（Theil–Sen 斜率，像素/秒）。

@@ -87,12 +87,12 @@ async function ready() {
     C.DEPTH_ON_WASM = true;                      // 這一頁只算單張照片，慢一點沒關係
     status("下載並載入辨識模型…");
     const pct = p => (Number.isFinite(p) ? ` ${Math.round(p * 100)}%` : "中…");   // 網站沒給檔案大小時沒有百分比
-    yolo = await YoloSegmenter.load(p => status(`下載辨識模型${pct(p)}`));
+    yolo = await YoloSegmenter.load(p => status(p >= 1 ? "辨識模型下載好了，正在準備…" : `下載辨識模型${pct(p)}`));
     status("下載並載入深度模型…");
     depth = new DepthWorker();
     depth.start();
     while (!depth.ready && !depth.error) {
-      status(`下載深度模型${pct(depth.progress)}`);
+      status(depth.progress >= 1 ? "深度模型下載好了，正在準備，較舊的手機要等一下…" : `下載深度模型${pct(depth.progress)}`);
       await new Promise(r => setTimeout(r, 300));
     }
     if (depth.error) status("深度模型無法使用，只測紅綠燈與斑馬線（斑馬線需要深度確認平地，會一律不報）。");

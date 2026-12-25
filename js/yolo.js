@@ -21,9 +21,9 @@ function withTimeout(promise, ms) {
 export class YoloSegmenter {
   // 有顯示晶片就用大模型；真的跑得動才算數（有些手機建立得起來，第一次推論才失敗）
   static async load(onProgress = () => {}) {
-    // 進度合併成一個百分比：執行環境約佔三分之二，模型約佔三分之一
-    await prepareRuntime(p => onProgress(p * 0.65));
-    const modelProgress = p => onProgress(0.65 + 0.35 * p);
+    // 進度合併成一個百分比：執行環境實際傳 4～5 MB，模型 10.6 MB
+    await prepareRuntime(p => onProgress(p * 0.35));
+    const modelProgress = p => onProgress(0.35 + 0.65 * p);
     if (C.USE_WEBGPU && await webgpuUsable()) {
       try {
         const bytes = await fetchModel(C.MODEL_URL, modelProgress);
@@ -129,6 +129,18 @@ export class YoloSegmenter {
     this.proto = proto ? { data: proto.data, size: proto.dims[2] } : null;
     this.lb = lb;
     return dets;
+  }
+
+  // 把一個框的周圍放大再辨識一次，回傳的框換回整張畫面的座標。遮罩算完之後才能呼叫（會蓋掉這一幀的遮罩資料）
+  async look(source, box, w, h) {
+    const [x1, y1, x2, y2] = box, bh = y2 - y1, half = Math.trunc(Math.max(bh, x2 - x1) * C.RIDER_ZOOM_SCALE / 2);
+    const cx = (x1 + x2) >> 1, cy = Math.trunc((y1 + y2) / 2 + 0.15 * bh);      // 往下偏一點：車在人的下面
+    const a = Math.max(cx - half, 0), b = Math.max(cy - half, 0), cw = Math.min(cx + half, w) - a, ch = Math.min(cy + half, h) - b;
+    if (cw < 8 || ch < 8) return [];
+    this.crop ??= makeCanvas(1, 1);
+    this.crop.width = cw; this.crop.height = ch;
+    this.crop.getContext("2d").drawImage(source, a, b, cw, ch, 0, 0, cw, ch);
+    return (await this.detect(this.crop, cw, ch)).map(d => ({ ...d, box: [d.box[0] + a, d.box[1] + b, d.box[2] + a, d.box[3] + b] }));
   }
 
   decode(data, n, lb, w, h, hasMasks = true) {
