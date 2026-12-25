@@ -135,7 +135,7 @@ body.logging .controls .mark{display:block}
   .gauge{padding:10px 12px;min-width:0}
   .gauge+.gauge{border-top:0;border-left:1px solid var(--line)}
   .gauge .head{flex-direction:column;align-items:flex-start;gap:2px}
-  .gauge .title{font-size:.75rem;line-height:1.3;white-space:nowrap}
+  .gauge .title{font-size:.75rem;line-height:1.3}
   .gauge .title .hint{display:none}
   .detail{min-height:2.8em;font-size:.72rem}      /* 固定留兩行：長的字換行不切掉，下面也不會上下跳 */
 }
@@ -186,13 +186,13 @@ body.logging .controls .mark{display:block}
     <ul class="features">
       <li><div><b>可能撞上或靠得很近時才提醒</b>從旁邊經過的人車大多不會響，貼近身邊時還是會提醒。警示分三級：「注意」代表約 3 秒內可能撞上，「危險」代表約 2 秒，「停」代表快撞上了，請立刻停下。</div></li>
       <li><div><b>速度與橫越偵測</b>朝你衝來或從面前快速橫越的機車、行人都會提醒。</div></li>
-      <li id="featureOverhead"><div><b>頭部高度障礙與地面高低差（輔助）</b>低垂的樹枝、招牌、柱子等頭部高度障礙物，以及前方地面的高低差（台階、路緣）也會提醒（只能抓到明顯的，坑洞看不到）。</div></li>
+      <li id="featureOverhead"><div><b>頭部高度障礙與地面高低差（輔助）</b>低垂的樹枝、招牌、柱子等頭部高度障礙物，以及前方地面的高低差（台階、路緣）也會提醒（只能抓到明顯的，坑洞看不到）。擋在路上的橘紅色交通錐也會說「有障礙物」。</div></li>
       <li><div><b>紅綠燈與斑馬線（輔助）</b>前方看到紅燈、綠燈或斑馬線時說一聲。只說明看到什麼，不判斷能不能過馬路：分不出是行人號誌還是車輛號誌，請依自己的判斷與周圍聲音決定。</div></li>
       <li><div><b>像倒車雷達一樣</b>只有一種警示音：越近越急促，很近時變成長音。戴上耳機時，聲音從物體所在的那一側傳來。偵測中約每 10 秒一聲輕音代表系統正常；兩聲低音重複代表暫時沒有偵測。</div></li>
     </ul>
     <div class="qr" id="qrBox"><p><b>在手機上開啟這個網址</b><span class="url" id="pageUrl"></span><br>辨識全部在手機上執行，不需要電腦。第一次開啟會下載約 20～50 MB 的模型，建議連 Wi-Fi。</p></div>
     <p class="fineprint">影像只在你的手機上即時分析，不會上傳或儲存。本系統僅提供輔助提示，只能提醒明顯的地面高低差、看不到坑洞，請繼續使用導盲杖或導盲犬。</p>
-    <p class="fineprint"><a class="url" href="try.html">輔助功能照片測試：拍一張照片，看紅綠燈、地面高低差、斑馬線的判斷（給協助者與評審）</a></p>
+    <p class="fineprint"><a class="url" style="display:block;padding:8px 0" href="try.html">輔助功能照片測試：拍一張照片，看紅綠燈、地面高低差、斑馬線的判斷（給協助者與評審）</a></p>
   </div>
 </section>
 
@@ -267,11 +267,11 @@ body.logging .controls .mark{display:block}
 // 戶外常沒有網路：把網頁與執行環境存在手機裡，斷網也能重新開啟（自簽憑證的網址瀏覽器會拒絕，這時略過）
 if (navigator.serviceWorker) {
   navigator.serviceWorker.register("sw.js").catch(function () {});
-  // 第一次開啟時 sw.js 還沒接管，沒有跨來源隔離（多執行緒需要）：接管後重新整理一次，開始偵測之後就不動它
+  // 第一次開啟時 sw.js 還沒接管，沒有跨來源隔離（多執行緒需要）：接管後重新整理一次；已經按過開始（包括還在等程式載入）就不動它，不然那一按會默默不見
   var ios = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
   var reloadOnce = function () {
     try {
-      if (window.crossOriginIsolated || ios || window.blindnavStarted || sessionStorage.getItem("blindnav-isolate")) return;
+      if (window.crossOriginIsolated || ios || window.blindnavStarted || document.getElementById("startBtn").blindnavWait || sessionStorage.getItem("blindnav-isolate")) return;
       sessionStorage.setItem("blindnav-isolate", "1");
       location.reload();
     } catch (e) { /* 無痕模式 */ }
@@ -311,7 +311,7 @@ window.addEventListener("error", function () {
 });
 </script>
 <!-- 每個程式檔的網址都帶版本號：改版後訊號弱時，新程式不會配到手機裡存的舊檔（12-25 模擬更新，12 組有 8 組打不開）。改版時和 sw.js 的 VERSION 一起加一 -->
-<script type="importmap">{"imports":{"./js/alerts.js":"./js/alerts.js?v=19","./js/analysis.js":"./js/analysis.js?v=19","./js/app.js":"./js/app.js?v=19","./js/audio.js":"./js/audio.js?v=19","./js/canvas.js":"./js/canvas.js?v=19","./js/config.js":"./js/config.js?v=19","./js/depth.js":"./js/depth.js?v=19","./js/depth-worker.js":"./js/depth-worker.js?v=19","./js/detector.js":"./js/detector.js?v=19","./js/motion.js":"./js/motion.js?v=19","./js/ort.js":"./js/ort.js?v=19","./js/overlay.js":"./js/overlay.js?v=19","./js/qr.js":"./js/qr.js?v=19","./js/tracker.js":"./js/tracker.js?v=19","./js/yolo.js":"./js/yolo.js?v=19","./js/scene.js":"./js/scene.js?v=19","./js/fieldlog.js":"./js/fieldlog.js?v=19","./js/hybrid.js":"./js/hybrid.js?v=19"}}</script>
-<script type="module" src="./js/app.js?v=19" onerror="blindnavLoadFailed()"></script>
+<script type="importmap">{"imports":{"./js/alerts.js":"./js/alerts.js?v=20","./js/analysis.js":"./js/analysis.js?v=20","./js/app.js":"./js/app.js?v=20","./js/audio.js":"./js/audio.js?v=20","./js/canvas.js":"./js/canvas.js?v=20","./js/config.js":"./js/config.js?v=20","./js/depth.js":"./js/depth.js?v=20","./js/depth-worker.js":"./js/depth-worker.js?v=20","./js/detector.js":"./js/detector.js?v=20","./js/motion.js":"./js/motion.js?v=20","./js/ort.js":"./js/ort.js?v=20","./js/overlay.js":"./js/overlay.js?v=20","./js/qr.js":"./js/qr.js?v=20","./js/tracker.js":"./js/tracker.js?v=20","./js/yolo.js":"./js/yolo.js?v=20","./js/scene.js":"./js/scene.js?v=20","./js/fieldlog.js":"./js/fieldlog.js?v=20","./js/hybrid.js":"./js/hybrid.js?v=20"}}</script>
+<script type="module" src="./js/app.js?v=20" onerror="blindnavLoadFailed()"></script>
 </body>
 </html>

@@ -2313,6 +2313,33 @@ test("語音：電量、鏡頭被擋住等提醒念到一半被警報打斷，�
     if (desc) Object.defineProperty(window, "speechSynthesis", desc); else delete window.speechSynthesis;
   }
 });
+test("障礙物：念完右邊，左邊又出現一個要馬上再念；站在兩個中間不會一直念", () => {
+  const hz = side => ({ kind: "obstacle", label: "前方障礙物", distanceM: 2, box: side === "left" ? [60, 354, 112, 492] : [250, 354, 300, 492], horizontalPosition: side });
+  const run = (sideAt, sec) => {
+    const engine = new AlertEngine(0), said = [];
+    for (let t = 10; t < 10 + sec; t += 0.1) for (const s of engine.update([], t, false, { frameWidth: 360, brightness: 90, staticHazards: [hz(sideAt(t - 10))] }).speech) said.push(s[0]);
+    return said;
+  };
+  eq(run(t => t < 2 ? "right" : "left", 4), ["右前方，有障礙物", "左前方，有障礙物"]);
+  assert(run(t => Math.floor(t * 3) % 2 ? "left" : "right", 60).length <= 4, "左右一直換也不能嘮叨");
+});
+test("語音：來電把語音引擎暫停後，下一句警報要叫它繼續；排著念不出來的舊句子過期就清掉，不能一直擋住後面的警報", () => {
+  const spoken = [], fake = { speaking: false, pending: false, paused: true, resume() { fake.paused = false; }, cancel() { fake.speaking = fake.pending = false; }, speak(u) { fake.pending = true; spoken.push(u.text); }, getVoices: () => [] };
+  const desc = Object.getOwnPropertyDescriptor(window, "speechSynthesis");
+  Object.defineProperty(window, "speechSynthesis", { value: fake, configurable: true });
+  try {
+    const a = new AudioOutput();
+    a.say("危險，左前方行人", C.SPEECH_PRIORITY.ttc);
+    assert(!fake.paused, "要叫語音引擎繼續");
+    a.say("危險，右前方行人", C.SPEECH_PRIORITY.ttc);
+    eq(spoken.length, 1, "剛送出的還在排隊，不重複疊");
+    a.speechDeadline = performance.now() - 1;
+    a.say("危險，右前方行人", C.SPEECH_PRIORITY.ttc);
+    eq(spoken.length, 2, "舊的過期了，新的要念");
+  } finally {
+    if (desc) Object.defineProperty(window, "speechSynthesis", desc); else delete window.speechSynthesis;
+  }
+});
 test("改版：index.html 的版本號和 sw.js 一致，每個程式檔都有列到", async () => {
   const text = async f => (await fetch(f)).text(), sw = await text("../sw.js"), html = await text("../index.html");
   const v = sw.match(/VERSION = (\d+)/)[1], map = JSON.parse(html.match(/<script type="importmap">(.*?)<\/script>/)[1]).imports;
@@ -2388,6 +2415,8 @@ test("實測紀錄（Heard It Come）：警報記下混合系統的 AI 碰撞機
   const csv = log.csv();
   assert(csv.includes(",0.87,C 區：AI,混合"), csv);
   assert(csv.includes(",,,純數學"), csv);
+  log.alert("前方，有障礙物", "前方障礙物", { kind: "obstacle", label: "前方障礙物", distanceM: 2 });
+  assert(log.csv().includes(",,,規則"), "障礙物不能記成純數學");
 });
 
 test("預計路線從腳下開始：平均地平線不準時，用這一格的腳對齊", () => {
@@ -2434,17 +2463,35 @@ test("落點算上車身寬度：廂型車的中心在旁邊 0.75 m，車身已�
 });
 
 test("交通錐：上窄下寬的橘色三角形才算；中間有白色反光帶也算；方塊、倒三角、衣服不算", () => {
-  const W = 360, H = 640, orange = [230, 80, 30], shape = (halfAt, { white = () => false, cx = 180, y1 = 380, y2 = 500 } = {}) => {
+  const W = 360, H = 640, orange = [230, 80, 30], shape = (halfAt, { white = () => false, band = [240, 240, 240], paint = () => orange, cx = 180, y1 = 380, y2 = 500, tilt = 0 } = {}) => {
     const px = new Uint8ClampedArray(W * H * 4).fill(150);
-    for (let y = y1; y < y2; y++) for (let x = 0; x < W; x++) if (Math.abs(x - cx) < halfAt((y - y1) / (y2 - y1))) px.set(white((y - y1) / (y2 - y1)) ? [240, 240, 240] : orange, (y * W + x) * 4);
+    const c = Math.cos(tilt * Math.PI / 180), s = Math.sin(tilt * Math.PI / 180), cy = (y1 + y2) / 2;
+    for (let y = y1 - 60; y < Math.min(H, y2 + 60); y++) for (let x = 0; x < W; x++) {
+      const k = ((x - cx) * s + (y - cy) * c + cy - y1) / (y2 - y1);
+      if (k >= 0 && k < 1 && Math.abs((x - cx) * c - (y - cy) * s) < halfAt(k)) px.set(white(k) ? band : paint(k), (y * W + x) * 4);
+    }
     return px;
   };
   const cone = k => 8 + 20 * k, n = px => findCones(px, W, H).length;
   eq([n(shape(cone)), n(shape(cone, { white: k => k > 0.35 && k < 0.5 })), n(shape(() => 25)), n(shape(k => 28 - 20 * k)), n(shape(k => 30 + 40 * k)), n(new Uint8ClampedArray(W * H * 4).fill(150))], [1, 1, 0, 0, 0, 0]);
+  for (const tilt of [10, -10, 20, -20]) eq([n(shape(cone, { tilt })), n(shape(() => 25, { tilt })), n(shape(() => 10, { tilt }))], [1, 0, 0], `手機歪 ${tilt} 度`);
+  for (const tilt of [0, 10, -10, 20, -20]) eq(n(shape(k => k < 0.7 ? 6 : 26, { tilt })), 0, "畚箕：直把手加寬底");
+  const two = k => k > 0.35 && k < 0.6, yellowish = v => [v, Math.round(v * 0.6), Math.round(v * 0.25)];
+  eq([n(shape(cone, { white: two })), n(shape(cone, { white: two, band: [30, 30, 30] }))], [1, 0], "中間是白色反光帶才接起來；黃黑電線桿中間是黑的");
+  eq([n(shape(cone, { paint: () => yellowish(210) })), n(shape(cone, { paint: k => yellowish(Math.round(160 + 90 * k)) }))], [1, 0], "偏黃的橘色錐也認得；車燈照在路面的反光有漸層，不是");
+  const wall = new Uint8ClampedArray(W * H * 4);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) wall.set(y % 40 < 6 || (x + Math.floor(y / 40) * 30) % 60 < 6 ? [120, 120, 120] : orange, (y * W + x) * 4);
+  eq(n(wall), 0, "紅磚牆：上下錯開的磚拼起來像錐");
+  const floor = shape(cone, { paint: () => [220, 130, 80] });       // 飽和度 0.64 的錐形光斑
+  for (let i = 0; i < floor.length; i += 4) if (floor[i] === 150) floor.set([200, 130, 84], i);      // 旁邊同色的地磚 0.58
+  eq([n(shape(cone, { paint: () => [220, 130, 80] })), n(floor)], [1, 0], "太陽照到的黃色地磚：旁邊也是同樣顏色");
   // 接進障礙物提醒：看到兩次才提醒；在旁邊 1 公尺外、和人的框重疊都不提醒；消失 1 秒後解除
   const said = (px, dets, ts = [0, 0.2]) => { const d = new HazardDetector({}, null); for (const t of ts) { d.updateCone(t > 1 ? shape(() => 0) : px, dets, t, W / 2, W, H); d.updateStatic([], t, W / 2, null, false, W, H); } return d.staticHazards.length; };
   const px = shape(cone);
-  eq([said(px, [], [0]), said(px, []), said(shape(cone, { cx: 330, y1: 400, y2: 480 }), []), said(px, [{ box: [140, 200, 220, 520] }]), said(px, [], [0, 0.2, 1.3])], [0, 1, 0, 0, 0]);
+  eq([said(px, [], [0]), said(px, []), said(shape(cone, { cx: 330, y1: 400, y2: 480 }), []), said(px, [{ box: [140, 200, 220, 520] }]), said(px, [{ box: [140, 200, 220, 460] }]), said(px, [], [0, 0.2, 1.3])], [0, 1, 0, 0, 1, 0], "橘色在人的框裡不算；底部比人的腳低是擺在前面的錐");
+  // 45 公分的小錐：只看大小會以為在 3 公尺外；知道手機角度時用錐底的位置算
+  const small = shape(k => 6 + 14 * k, { y1: 480, y2: 560 }), far = pitch => { const d = new HazardDetector({}, null); d.pitchDeg = pitch; d.updateCone(small, [], 0, W / 2, W, H); return d.cone.hazard?.distanceM ?? null; };
+  eq([far(null), far(-10) < 2 && far(-10) > 1.5], [null, true], "小錐的距離");
 });
 
 // part＝[第幾份, 共幾份]：慢的電腦可以分開同時跑

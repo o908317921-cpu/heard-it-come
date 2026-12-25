@@ -100,6 +100,7 @@ export class AlertEngine {
     this.nearSince = new Map();       // 追蹤編號 → [第一次「過近」的時間, 最後看到的時間]（跟隨時只提醒一次用）
     this.alarmClosest = each(Infinity);
     this.alarmRepeats = each(0);
+    this.staticSides = new Set();     // 這次障礙物警報已經念過的方向
     this.lastAlarmOn = -Infinity;
     this.ttcLastHit = new Map();      // 追蹤編號 → 最後一次判定即將撞上的時間
     this.ttcLastUrgent = new Map();
@@ -147,6 +148,7 @@ export class AlertEngine {
     this.alarmSeen[kind] = new Set();
     this.alarmClosest[kind] = Infinity;
     this.alarmRepeats[kind] = 0;
+    if (kind === "static") this.staticSides = new Set();
   }
 
   // 近物一直待在原處：使用者多半是停著，或正在跟對方說話。距離不明時不能判斷，繼續警示
@@ -331,9 +333,11 @@ export class AlertEngine {
         const repeatGap = Math.min(C.ALARM_VOICE_REPEAT_SEC * 2 ** Math.max(0, this.alarmRepeats[kind] - 1),
                                    C.ALARM_VOICE_REPEAT_MAX_SEC);
         // 已經在喊「危險／停」的物體不用再說一次「很近／很快」，警示音會持續響
+        // 念完「右前方」，左邊又冒出一個障礙物：人可能正往左閃，這一側第一次出現也要念
+        const newSide = kind === "static" && worst.horizontalPosition !== "center" && this.staticSides.size > 0 && !this.staticSides.has(worst.horizontalPosition);
         const unannounced = redItems.filter(item => !hitIds.has(item.trackId));
         if (unannounced.length && sinceVoice >= C.ALARM_VOICE_MIN_GAP_SEC
-            && (!wasOn || (sinceVoice >= repeatGap && this.alarmRepeats[kind] < C.ALARM_VOICE_MAX_SAYS))) {
+            && (!wasOn || newSide || (sinceVoice >= repeatGap && this.alarmRepeats[kind] < C.ALARM_VOICE_MAX_SAYS))) {
           const speak = maxBy(unannounced, severity);
           if (!this.saidRecently(sayText(speak), ts)) waiting.push({ priority: C.SPEECH_PRIORITY[kind], kind, text: sayText(speak), log: logText(speak),
                          dir: speak.horizontalPosition });
@@ -392,6 +396,7 @@ export class AlertEngine {
       const pick = maxBy(waiting, item => item.priority);
       this.lastAlarmVoice[pick.kind] = this.lastAnyVoice = ts;
       this.alarmRepeats[pick.kind]++;
+      if (pick.kind === "static") this.staticSides.add(pick.dir);
       out.alerts.push([pick.log, pick.dir]);
       out.speech.push([pick.text, pick.priority]);
     }

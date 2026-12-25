@@ -48,7 +48,9 @@ export class AudioOutput {
     this.beepLoop(++this.loopId);
     // 狀態提示音：系統真的在看的時候才響，約每 10 秒一聲；戶外也要聽得到
     clearInterval(this.statusTimer);
+    this.engineAliveAt = performance.now();
     this.statusTimer = setInterval(() => {
+      this.checkEngine();
       if (!this.running || !this.enabled || !this.ctx || !C.STATUS_TONE_ENABLED || document.hidden || this.paused) return;
       if (this.beep || this.speaking()) return;
       const now = performance.now();
@@ -56,6 +58,21 @@ export class AudioOutput {
       this.lastStatusTone = now;
       this.statusTone();
     }, 250);
+  }
+
+  // 講完電話後，有些手機的聲音引擎叫不回來，或說自己在跑但時間不走：太久沒動就換一個新的，不然之後都沒有警示音
+  checkEngine() {
+    if (!this.ctx) return;
+    const now = performance.now(), time = this.ctx.currentTime;
+    if (document.hidden || time !== this.engineTime) { this.engineAliveAt = now; this.engineTime = time; return; }
+    if (now - this.engineAliveAt < 4000) return;
+    this.engineAliveAt = now;
+    const old = this.ctx;
+    try {
+      this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+      this.ctx.resume().catch(() => {});
+      old.close().catch(() => {});
+    } catch (e) { /* 換不成就繼續用舊的，4 秒後再試 */ }
   }
 
   stop() {
@@ -102,6 +119,9 @@ export class AudioOutput {
     const s = window.speechSynthesis;
     if ((!this.enabled && !force && pri < 4) || !s) return;
     let queued = false;
+    // 來電會把語音引擎暫停，有些手機不會自己恢復；排著一直念不出來的舊句子也不能擋住後面的警報
+    if (s.paused) s.resume();
+    if (s.pending && performance.now() > this.speechDeadline) this.hush();
     if (s.speaking || s.pending) {
       // 「停」不能被排隊中的句子擋掉：第一個人的「停」正在念、第二個人的「危險」在排隊時，
       // 第二個人的「停」原本會被丟掉，之後也不會再念（alerts.js 已經記成念過了）
@@ -184,6 +204,7 @@ export class AudioOutput {
   // 一聲短音；pan 為 -1（左）~ 1（右），戴耳機時聲音從物體所在的那一側傳來
   tone(freq, ms, at, pan, vol = 0.16, type = "square") {
     const ctx = this.ctx;
+    if (ctx.state !== "running") return;      // 暫停時排進去的聲音，恢復那一刻會全部疊在一起爆出來
     const o = ctx.createOscillator(), g = ctx.createGain();
     o.type = type;
     o.frequency.value = freq;

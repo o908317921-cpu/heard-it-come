@@ -46,7 +46,7 @@ export class FieldLog {
       type: "alert", kind, text,
       obj: track?.label ?? null, dir: track?.horizontalPosition ?? null,
       ttc: fixed(track?.ttcSec), dist: fixed(track?.distanceM), age: fixed(track?.ageSec), fps: fixed(fps), pitch: fixed(pitch),
-      ai: fixed(track?.hybrid?.p, 2), gate: track?.hybrid?.gate ?? null, mode: track ? (track.hybrid ? "混合" : "純數學") : null,
+      ai: fixed(track?.hybrid?.p, 2), gate: track?.hybrid?.gate ?? null, mode: track ? (track.hybrid ? "混合" : track.kind ? "規則" : "純數學") : null,      // 有 kind 的是靜態障礙物，不能混進「純數學」的數據
     });
   }
 

@@ -105,41 +105,80 @@ export function findCones(rgba, w, h) {
   for (let y = Math.floor(gh * 0.3); y < gh; y++) for (let x = 0; x < gw; x++) {
     const i = (y * step * w + x * step) * 4, r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
     // 色相約 357～24 度（路邊紅線偏粉紅，不算）、飽和度 0.6 以上、不太暗；紅色一定最大，先用減法篩掉大部分像素
-    if (r >= 89 && r > g && r > b && r - Math.min(g, b) >= 0.6 * r && g - b <= 0.4 * (r - Math.min(g, b)) && b <= g + 0.05 * (r - Math.min(g, b))) on[y * gw + x] = 1;
+    if (r < 89 || r <= g || r <= b) continue;
+    const range = r - Math.min(g, b);
+    if (range >= 0.6 * r && g - b <= (r >= 150 ? 0.58 : 0.4) * range && b <= g + 0.05 * range) on[y * gw + x] = 1;
   }
   for (let s = 0; s < on.length; s++) {
     if (!on[s]) continue;
-    const stack = [s], rows = new Map();
+    const stack = [s], pixels = [], box = [gw, gh, 0, 0];
     on[s] = 0;
     while (stack.length) {
-      const p = stack.pop(), x = p % gw, y = (p - x) / gw, r = rows.get(y);
-      if (!r) rows.set(y, [x, x, 1]); else { r[0] = Math.min(r[0], x); r[1] = Math.max(r[1], x); r[2]++; }
+      const p = stack.pop(), x = p % gw, y = (p - x) / gw;
+      pixels.push([x, y]);
+      box[0] = Math.min(box[0], x); box[1] = Math.min(box[1], y); box[2] = Math.max(box[2], x + 1); box[3] = Math.max(box[3], y + 1);
       for (const q of [x > 0 ? p - 1 : -1, x < gw - 1 ? p + 1 : -1, p - gw, p + gw]) if (q >= 0 && q < on.length && on[q]) { on[q] = 0; stack.push(q); }
     }
-    if (rows.size >= 3) blobs.push(rows);
+    if (box[3] - box[1] >= 3) blobs.push({ pixels, box });
   }
-  const span = rows => { const ys = [...rows.keys()], r = [...rows.values()]; return [Math.min(...r.map(v => v[0])), Math.min(...ys), Math.max(...r.map(v => v[1])) + 1, Math.max(...ys) + 1]; };
-  const parts = blobs.map(rows => ({ rows, box: span(rows) })).sort((a, b) => b.box[3] - a.box[3]), cones = [];
-  for (const { rows, box } of parts) {
-    if (box[3] - box[1] < gh * 0.05) continue;      // 紅色碎點很多的畫面，每一點都比對會拖慢手機
+  // 上下兩截中間要是亮的白色反光帶；黃黑相間的電線桿中間是黑的
+  const whiteBetween = (x, from, to) => {
+    let n = 0, white = 0;
+    for (let y = from; y < to; y++, n++) { const i = (y * step * w + x * step) * 4; if (Math.min(rgba[i], rgba[i + 1], rgba[i + 2]) >= 70) white++; }
+    return white >= n * 0.5;
+  };
+  // 塑膠錐的亮度很均勻（最亮處只比中間亮 4～9%）；車燈照在路面的橘色反光是漸層的（多半 11～25%）
+  // 只檢查偏黃的橘色：夜裡被車燈照到的紅橘色錐本來就不均勻
+  const even = pixels => {
+    const at = pixels.filter((_, i) => i % Math.ceil(pixels.length / 500) === 0).map(([x, y]) => (y * step * w + x * step) * 4), v = at.map(i => rgba[i]).sort((a, b) => a - b);
+    const yellowish = at.filter(i => rgba[i + 1] - rgba[i + 2] > 0.4 * (rgba[i] - Math.min(rgba[i + 1], rgba[i + 2]))).length;
+    return yellowish < 0.2 * v.length || v[Math.floor(v.length * 0.9)] <= 1.11 * v[v.length >> 1];
+  };
+  // 錐的顏色和左右兩旁差很多（飽和度差 0.2 以上）；磚牆、太陽照到的黃色地磚，旁邊也是同樣顏色（0.13 以下）
+  const standsOut = (pixels, x1, y1, x2, y2) => {
+    const vivid = (x, y) => { const i = (y * step * w + x * step) * 4, top = Math.max(rgba[i], rgba[i + 1], rgba[i + 2]); return top ? 1 - Math.min(rgba[i], rgba[i + 1], rgba[i + 2]) / top : 0; };
+    const median = v => { const few = v.filter((_, i) => i % Math.ceil(v.length / 500) === 0).sort((a, b) => a - b); return few[few.length >> 1] ?? 0; }, side = Math.ceil((x2 - x1) / 3), beside = [];
+    for (let y = y1; y < y2; y++) for (let k = 1; k <= side; k++) for (const x of [x1 - k, x2 - 1 + k]) if (x >= 0 && x < gw) beside.push(vivid(x, y));
+    return median(pixels.map(([x, y]) => vivid(x, y))) - median(beside) >= 0.15;
+  };
+  blobs.sort((a, b) => b.box[3] - a.box[3]);
+  const cones = [];
+  for (const { pixels, box } of blobs) {
+    if (box[3] - box[1] < gh * 0.02 || box[2] - box[0] < gw * 0.04) continue;      // 紅色碎點很多的畫面，每一點都比對會拖慢手機
     // 白色反光帶把錐切成上下兩截：把正上方、比較窄的那一截接回來
-    let all = new Map(rows), [x1, y1, x2, y2] = box;
-    for (const up of parts) {
+    let all = pixels, [x1, y1, x2, y2] = box;
+    for (const up of blobs) {
       const [a, b, c, d] = up.box, mid = (a + c) / 2;
-      if (d <= y1 && y1 - d <= 0.5 * (y2 - y1) && c - a < x2 - x1 && mid > x1 && mid < x2) { all = new Map([...all, ...up.rows]); y1 = b; }
+      if (d <= y1 + 1 && y1 - d <= 0.8 * (x2 - x1) && c - a < x2 - x1 && mid > x1 && mid < x2 && whiteBetween(Math.floor(mid), d, y1)) { all = all.concat(up.pixels); y1 = b; }
     }
-    const height = y2 - y1, width = x2 - x1;
-    if (height < gh * 0.08 || height < 1.4 * width || height > 3.3 * width) continue;
-    const k = Math.max(1, Math.floor(height / 4)), part = (from, to) => [...all].filter(([y]) => y >= from && y < to).map(e => e[1]);
-    const mean = (rs, f) => rs.reduce((sum, r) => sum + f(r), 0) / Math.max(1, rs.length), top = part(y1, y1 + k), low = part(y2 - k, y2);
-    const middle = part(y1 + k, y2 - k), count = r => r[2], center = r => (r[0] + r[1]) / 2;
-    if (!top.length || !middle.length || mean(top, count) > 0.65 * mean(low, count)) continue;
-    if (mean(middle, count) < mean(top, count) || mean(middle, count) > mean(low, count)) continue;
-    if (Math.abs(mean(top, center) - mean(low, center)) > 0.2 * width) continue;
-    if (mean([...all.values()], r => r[2] / (r[1] - r[0] + 1)) < 0.8) continue;      // 每一列都要幾乎填滿：招牌文字、花紋不是
-    cones.push([x1, y1, x2, y2].map(v => v * step));
+    // 先用外框淘汰，整面橘色的牆才不會每個角度都算一遍
+    const wide = x2 - x1, tall = y2 - y1;
+    if (tall < gh * 0.08 || tall < wide || tall > 3.5 * wide || wide > gw * 0.6 || !standsOut(all, x1, y1, x2, y2)) continue;
+    // 手機掛在胸前常歪一二十度，錐也跟著斜：轉正再看形狀
+    if (even(all) && [0, 10, -10, 20, -20].some(deg => coneShaped(all, deg))) cones.push([x1, y1, x2, y2].map(v => v * step));
   }
   return cones;
+}
+
+// 這一塊顏色轉 deg 度之後，是不是上窄下寬、左右對稱、填滿的三角形
+function coneShaped(pixels, deg) {
+  const c = Math.cos(deg * Math.PI / 180), s = Math.sin(deg * Math.PI / 180), rows = new Map();
+  let x1 = Infinity, x2 = -Infinity, y1 = Infinity, y2 = -Infinity;
+  for (const [px, py] of pixels) {
+    const x = Math.round(px * c - py * s), y = Math.round(px * s + py * c), r = rows.get(y);
+    if (!r) rows.set(y, [x, x, 1]); else { r[0] = Math.min(r[0], x); r[1] = Math.max(r[1], x); r[2]++; }
+    x1 = Math.min(x1, x); x2 = Math.max(x2, x + 1); y1 = Math.min(y1, y); y2 = Math.max(y2, y + 1);
+  }
+  const height = y2 - y1, width = x2 - x1;
+  if (height < 1.4 * width || height > 3.3 * width) return false;
+  const k = Math.max(1, Math.floor(height / 4)), part = (from, to) => [...rows].filter(([y]) => y >= from && y < to).map(e => e[1]);
+  const mean = (rs, f) => rs.reduce((sum, r) => sum + f(r), 0) / Math.max(1, rs.length), top = part(y1, y1 + k), low = part(y2 - k, y2);
+  const middle = part(y1 + k, y2 - k), count = r => r[2], center = r => (r[0] + r[1]) / 2;
+  if (!top.length || !middle.length || mean(top, count) > 0.65 * mean(low, count)) return false;
+  // 要一路慢慢變寬（真的錐量到 0.5～0.8）：紅色畚箕的把手一樣細、到底才突然變寬（0～0.2）
+  if (mean(middle, count) < mean(top, count) + 0.35 * (mean(low, count) - mean(top, count)) || mean(middle, count) > mean(low, count)) return false;
+  if (Math.abs(mean(top, center) - mean(low, center)) > 0.2 * width) return false;
+  return mean([...rows.values()], r => r[2] / (r[1] - r[0] + 1)) >= 0.8;      // 每一列都要幾乎填滿：招牌文字、花紋不是
 }
 
 // rgba：畫面像素（Uint8ClampedArray）；回傳 "red" / "yellow" / "green" / null（分不出來）

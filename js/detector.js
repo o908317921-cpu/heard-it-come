@@ -353,11 +353,17 @@ export class HazardDetector {
     if (now - this.cone.lastSeen > C.STATIC_RELEASE_SEC) this.cone = { hits: 0, lastSeen: -Infinity };
     if (!C.CONE_ENABLED) return;
     const f = focalPx(w, h);
-    const near = findCones(rgba, w, h).map(box => ({ box, distanceM: C.CONE_BODY_M * f / (box[3] - box[1]) })).filter(({ box, distanceM }) => {
+    // 只看大小的話，45 公分的小錐會被當成很遠的大錐，走到面前都不響。有手機的俯仰角時，再用錐底落在地面哪裡算一次，取近的
+    const ground = y => {
+      const down = Math.atan((y - h / 2) / f) - (this.pitchDeg ?? NaN) * Math.PI / 180;
+      return down > 0 ? C.CAMERA_HEIGHT_CM / 100 / Math.tan(down) : Infinity;
+    };
+    const near = findCones(rgba, w, h).map(box => ({ box, distanceM: Math.min(C.CONE_BODY_M * f / (box[3] - box[1]), ground(box[3])) })).filter(({ box, distanceM }) => {
       const cx = (box[0] + box[2]) / 2, cy = (box[1] + box[3]) / 2;
       const inner = Math.max(0, box[0] - pathCenterX, pathCenterX - box[2]);
       return distanceM <= C.CONE_ALERT_DISTANCE_M && inner * distanceM / f <= C.CONE_PATH_HALF_M
-        && !detections.some(d => cx > d.box[0] && cx < d.box[2] && cy > d.box[1] && cy < d.box[3]);     // 橘色衣服、車尾燈
+        // 橘色衣服、車尾燈整塊都在框裡；底部比人的腳還低，是擺在人前面的錐
+        && !detections.some(d => cx > d.box[0] && cx < d.box[2] && cy > d.box[1] && box[3] < d.box[3] + 0.1 * (box[3] - box[1]));
     }).sort((a, b) => a.distanceM - b.distanceM)[0];
     if (near) this.cone = { hits: this.cone.hits + 1, lastSeen: now, hazard: { kind: "obstacle", label: C.STATIC_TEXT.obstacle, ...near, horizontalPosition: horizontalPosition(near.box, w), source: "color" } };
     else if (this.cone.hits < C.STATIC_CONFIRM_COUNT) this.cone.hits = 0;

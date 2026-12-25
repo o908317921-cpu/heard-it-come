@@ -272,8 +272,12 @@ function updatePanel(summary, update, staticHazards) {
   } else {
     setBar("probBar", 0, C.LEVEL_COLORS.GREEN); setValue("probValue", "--"); $("probDetail").textContent = "尚無碰撞風險";
   }
-  const p = summary.nearest;
-  if (p) {
+  const p = summary.nearest, hz = staticHazards[0];
+  if (hz && !(p && p.distanceM <= hz.distanceM)) {      // 障礙物比人車近：上面亮著「前方障礙物」，這裡不能寫 10 公尺外的行人
+    setBar("distBar", 1, C.LEVEL_COLORS.RED);
+    setValue("distValue", Number.isFinite(hz.distanceM) ? `${hz.distanceM.toFixed(1)} 公尺` : "很近", C.LEVEL_COLORS.RED);
+    $("distDetail").textContent = [hz.label, C.DIRECTION_TEXT[hz.horizontalPosition]].filter(Boolean).join("｜");
+  } else if (p) {
     const c = C.ALERT_COLORS[p.level];     // 和框同一個顏色：同一個人不能框是綠的、這裡是紅的
     setBar("distBar", p.fill, c);
     setValue("distValue", Number.isFinite(p.distanceM) ? `${p.distanceM.toFixed(1)} 公尺` : C.PROXIMITY_TEXT[p.proximity], c);
@@ -447,10 +451,16 @@ function shiftBox([x1, y1, x2, y2], dx, dy) { return [x1 + dx, y1 + dy, x2 + dx,
 let lastOverlayDraw = 0;
 function renderOverlay(t) {
   overlayRaf = 0;
-  if (!overlayState || !running) return;
+  if (!(overlayState && running) && !(isIOS && stream)) return;
   overlayRaf = requestAnimationFrame(renderOverlay);
   if (t - lastOverlayDraw < C.OVERLAY_MIN_FRAME_MS) return;   // 慢手機不要每次螢幕更新都畫：運算要留給辨識
-  paintOverlay();
+  if (overlayState) { paintOverlay(); return; }
+  // iPhone 載入中還沒有辨識結果：先只畫鏡頭畫面（原因見 paintOverlay）
+  lastOverlayDraw = t;
+  const { videoWidth: w, videoHeight: h } = video, canvas = octx.canvas;
+  if (!w) return;
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  octx.drawImage(video, 0, 0, w, h);
 }
 // 每次辨識完一定畫一次；螢幕更新被瀏覽器放慢時（省電模式、視窗被擋住），框也不會比辨識還少更新
 function paintOverlay() {
@@ -534,7 +544,7 @@ async function processFrame(now, id) {
   const said = paused ? [] : update.speech.concat(sceneLines);
   for (const [text, pri] of said) {
     // 紀錄和有沒有念無關：「只有嗶聲」模式不念「注意／危險」，但警報是真的發了，不記的話實測數據會少一大半
-    if (prefs.fieldlog && pri > 0) fieldlog.alert(text, alertKind(text, pri), alertTarget(tracks), fps, pitchDeg());
+    if (prefs.fieldlog && pri > 0) fieldlog.alert(text, alertKind(text, pri), alertTarget(tracks, text), fps, pitchDeg());
     if (prefs.mode !== "voice" && !((pri === 0 && text !== C.CLEAR_TEXT) || pri >= 4)) continue;
     if ([C.CAMERA_BLOCKED_TEXT, C.LOW_LIGHT_TEXT, C.LOW_FPS_TEXT].includes(text)) audio.sayUntilHeard(text, pri);
     else if (pri === C.SPEECH_PRIORITY.scene) { sceneSaying = detector.sceneSpeech; audio.say(text, pri, false, () => { sceneSaying = []; }); }
@@ -588,11 +598,13 @@ async function processFrame(now, id) {
 let yoloLoading = null;
 async function loadModels(id) {
   if (yolo) return;
+  setConn("wait", "載入中…");        // 下載到一半按停止又重新開始時，會接上原本的下載，不會再跑一次 loadYolo
+  setBanner("idle", "載入中…");
+  setLoading("正在準備", 0, 5);
   if (!yoloLoading) yoloLoading = loadYolo(id).finally(() => { yoloLoading = null; });
   await yoloLoading;
 }
 async function loadYolo(id) {
-  setLoading("正在準備", 0, 5);
   // 程式檔下載失敗一次很常見（訊號差）：自己再試兩次，不要叫使用者重按
   let modules;
   for (let left = 2; !modules; left--) {
@@ -601,23 +613,22 @@ async function loadYolo(id) {
       const yoloFile = await import("./yolo.js");
       modules = [await import("./detector.js"), yoloFile];
     }
-    catch (e) { if (!left || id !== runId) throw e; await new Promise(ok => setTimeout(ok, 1500)); }
+    catch (e) { if (!left || !starting) throw e; await new Promise(ok => setTimeout(ok, 1500)); }
   }
   HazardDetector = modules[0].HazardDetector;
   YoloSegmenter = modules[1].YoloSegmenter;
-  setConn("wait", "載入中…");
-  setBanner("idle", "載入中…");
-  setLoading("正在下載", 5, 13);
+  if (starting) setLoading("正在下載", 5, 13);
   // 第一次下載可能要一兩分鐘，看不到進度條的人要用聽的才知道還在動
   let percent = null;
   const tick = setInterval(() => {
-    if (id !== runId) return;     // 已經按了停止，不要再報進度
+    if (!starting) return;     // 已經按了停止，不要再報進度（重新開始後要繼續報）
     audio.say(percent >= 100 ? "下載好了，正在準備" : "還在下載，請稍候", 0);
   }, 15000);
   try {
     yolo = await YoloSegmenter.load(p => {
       if (Number.isFinite(p)) {
         percent = Math.round(p * 100);
+        if (!starting) return;
         if (percent >= 100) setLoading("正在準備", 70, 85); else setLoading("正在下載", 5 + p * 65, Math.min(70, 13 + p * 65));
       }
     });
@@ -729,6 +740,7 @@ $("startBtn").onclick = async () => {
     $("stage").style.aspectRatio = `${video.videoWidth} / ${video.videoHeight}`;
     if (video.videoHeight) $("stage").style.setProperty("--ar", video.videoWidth / video.videoHeight);
     frontCamera = stream.getVideoTracks()[0]?.getSettings?.().facingMode === "user";
+    if (isIOS && !overlayRaf) overlayRaf = requestAnimationFrame(renderOverlay);
     try { localStorage.setItem("blindnav-started", "1"); } catch (e) { /* 無痕模式 */ }
     everAlive = false; resumePending = false; cameraBlocked = false;
     lostSince = null; toldLost = false; lostVoiceGap = 30000;
@@ -791,14 +803,17 @@ $("startBtn").onclick = async () => {
     loop(id);
   } catch (e) {
     console.error(e);
+    if (id !== runId) return;      // 這次啟動早就被停掉了：晚來的失敗不能關掉後來重新開始的那一次
     const message = startErrorText(e);
     try { localStorage.removeItem("blindnav-loading"); } catch (e2) { /* 無痕模式 */ }
     stopAll();
+    starting = false;
+    $("startBtn").disabled = false;
     // 畫面多顯示技術細節（語音不念）：回報問題時看得到真正的原因
     $("startError").textContent = message + `（${e.name}: ${String(e.message || e).slice(0, 160)}）`;
     audio.say(message, 3, true);
   } finally {
-    if (id === runId || !running) {
+    if (id === runId) {
       starting = false;
       $("startBtn").disabled = false;
     }
@@ -812,10 +827,14 @@ function alertKind(text, pri) {
   if (hazard) return C.STATIC_TEXT[hazard[0]];
   return { 4: "停", 3: "危險", 2.5: "注意", 2: "很近", 1: "很快／橫越" }[pri] ?? "其他";
 }
-function alertTarget(tracks) {
+// text：念的那句；空的＝只有嗶聲
+function alertTarget(tracks, text = "") {
+  // 障礙物的警報要記障礙物，不能記成旁邊最近的行人
+  if (lastHazards.length && Object.values(C.STATIC_TEXT).includes(alertKind(text, 0))) return lastHazards[0];
   const seen = tracks.filter(tr => !tr.isPredicted);
   const hits = seen.filter(tr => tr.inCollisionZone && Number.isFinite(tr.ttcSec));
   if (hits.length) return hits.reduce((a, b) => (b.ttcSec < a.ttcSec ? b : a));
+  if (lastHazards.length && !text) return lastHazards[0];
   const near = seen.filter(tr => Number.isFinite(tr.distanceM));
   return near.length ? near.reduce((a, b) => (b.distanceM < a.distanceM ? b : a)) : null;
 }
@@ -829,7 +848,7 @@ function clearPicture() {
 }
 
 function stopAll() {
-  if (running) fieldlog.stop();
+  if (running) { fieldlog.stop(); savePrefs(); }      // savePrefs：首頁的紀錄摘要要跟著更新
   running = false;
   setLoading(null);
   try { localStorage.removeItem("blindnav-loading"); } catch (e) { /* 無痕模式 */ }
@@ -916,7 +935,7 @@ $("logBtn").onclick = () => {
 $("exportBtn").onclick = async () => {
   const sum = fieldlog.summary();
   if (!fieldlog.events.length) { audio.say("還沒有實測紀錄", 1, true); return; }
-  const name = `hear-it-coming-實測紀錄-${new Date().toISOString().slice(0, 10)}.csv`;
+  const name = `heard-it-come-實測紀錄-${new Date().toLocaleDateString("sv")}.csv`;      // sv：年-月-日；toISOString 是格林威治時間，早上 8 點前會寫成前一天
   const file = new File([fieldlog.csv()], name, { type: "text/csv" });
   if (navigator.canShare?.({ files: [file] })) {
     try {
