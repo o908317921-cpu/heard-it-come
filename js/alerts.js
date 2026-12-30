@@ -118,6 +118,7 @@ export class AlertEngine {
     this.darkSince = null;
     this.lastLowLightVoice = -Infinity;
     this.lastBlockedVoice = -Infinity;
+    this.blockedSince = null;
     this.blockedGap = C.CAMERA_BLOCKED_REPEAT_SEC;
     this.stoppedSince = null;         // 使用者從什麼時候停下來
     this.vehicleBoxes = new Map();    // 車輛最近的框大小 → [[時間, 寬, 高]]
@@ -261,7 +262,7 @@ export class AlertEngine {
   }
 
   // ts 單位為秒；walking：使用者在走 true、停著 false、不知道 null
-  update(allTracks, ts, speaking, { brightness = null, frameWidth = C.FRAME_WIDTH, staticHazards = [], walking = null } = {}) {
+  update(allTracks, ts, speaking, { brightness = null, blank = false, frameWidth = C.FRAME_WIDTH, staticHazards = [], walking = null } = {}) {
     // 這一幀沒有真的看到的物體（暫留）不能發出警報：可能只是鏡頭轉走了
     const seenNow = allTracks.filter(tr => !tr.isPredicted), quiet = this.calmVehicles(seenNow, ts, walking);
     const tracks = quiet.length ? seenNow.filter(tr => !quiet.includes(tr)) : seenNow;
@@ -414,11 +415,13 @@ export class AlertEngine {
       if (this.lastHazard - this.hazardSince >= C.CLEAR_MIN_ALARM_SEC) out.speech.push([C.CLEAR_TEXT, C.SPEECH_PRIORITY.info]);
     }
 
-    // ④ 光線不足
-    if (brightness != null && brightness < C.LOW_LIGHT_MEAN) {
+    // ④ 光線不足、鏡頭被擋住。blank：畫面沒有內容（手指透光、衣服、過曝），不一定暗，但偵測器這時完全沒在辨識
+    const blocked = blank || brightness != null && brightness < C.CAMERA_BLOCKED_MEAN;
+    this.blockedSince = blocked ? this.blockedSince ?? ts : null;
+    if (blocked || brightness != null && brightness < C.LOW_LIGHT_MEAN) {
       if (this.darkSince == null) this.darkSince = ts;
       out.lowLight = ts - this.darkSince >= C.LOW_LIGHT_HOLD_SEC;
-      out.cameraBlocked = out.lowLight && brightness < C.CAMERA_BLOCKED_MEAN;
+      out.cameraBlocked = blocked && ts - this.blockedSince >= C.LOW_LIGHT_HOLD_SEC;
       if (out.cameraBlocked) {
         if (ts - this.lastBlockedVoice >= this.blockedGap) {
           if (Number.isFinite(this.lastBlockedVoice)) this.blockedGap = Math.min(this.blockedGap * 2, 300);

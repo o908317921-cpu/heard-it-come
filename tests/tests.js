@@ -936,6 +936,23 @@ test("鏡頭被擋住：說清楚，愈說愈少，不混著說光線不足", ()
   assert(times.length && times[0] <= C.LOW_LIGHT_HOLD_SEC + 0.2 && times.length <= 6, String(times));
   eq(spokenAt(log, C.LOW_LIGHT_TEXT), []);
 });
+test("鏡頭被蓋住但不是全黑（手指、衣服、過曝）：系統根本沒在看，要說出來；只有一兩格不說，暗也不能提早", () => {
+  const log = runFrames(new AlertEngine(0), () => [], 60, { brightness: 90, blank: true });
+  const times = spokenAt(log, C.CAMERA_BLOCKED_TEXT);
+  assert(times.length && times[0] <= C.LOW_LIGHT_HOLD_SEC + 0.2, String(times));
+  const a = new AlertEngine(0);
+  for (let i = 0; i < 60; i++) assert(!a.update([], i / 10, false, { brightness: 30, blank: i % 10 === 9 }).cameraBlocked, `第 ${i} 格`);
+});
+test("昏暗時只有一格特別暗：不能誤說鏡頭被擋住；連續 2 秒才說", () => {
+  const go = end => { const e = new AlertEngine(0); let n = 0; for (let i = 0; i < 80; i++) n += e.update([], i / 10, false, { brightness: i >= 40 && i < end ? 8 : 30 }).cameraBlocked; return n; };
+  eq(go(41), 0); assert(go(70) >= 8);
+});
+test("偵測器：畫面沒有內容時標成 blank，有內容就恢復", async () => {
+  const det = new HazardDetector(new FakeYolo(() => 200), null), gray = fakeFrame(640, 480);
+  gray.imageData.data.fill(120);
+  await det.process(gray, 0.1); eq(det.blank, true);
+  await det.process(scene, 0.2); eq(det.blank, false);
+});
 test("只有真的全黑才算被擋住", () => {
   const a = new AlertEngine(0);
   a.update([], 0, false, { brightness: 3 });

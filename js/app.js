@@ -399,6 +399,7 @@ function withWatchdog(promise) {
   });
 }
 
+let frameErrors = 0;      // 連續幾格出錯
 async function loop(id) {
   if (!running || id !== runId) return;
   const started = performance.now();
@@ -406,6 +407,7 @@ async function loop(id) {
     if (video.readyState >= 2 && video.videoWidth && !document.hidden && !videoFrozen && cameraLive()) {   // 斷掉後的黑畫面不能拿去判斷「太暗」
       inFlight = processFrame(started / 1000, id);
       await withWatchdog(inFlight);
+      frameErrors = 0;
     }
   } catch (e) {
     const wasGpu = yolo?.backend === "webgpu";
@@ -417,9 +419,11 @@ async function loop(id) {
     }
     if (id !== runId) return;   // 已經按了停止，這一幀的錯誤不用管
     console.error(e);
+    // 偶爾一格出錯（切換鏡頭的瞬間等）：再試下一格，不能讓保護整個停掉；連續三格都錯才往下處理
+    if (!(e instanceof AnalysisStuck) && ++frameErrors < 3) { loopTimer = setTimeout(() => loop(id), 200); return; }
     // 顯示晶片出問題（手機記憶體不夠、驅動程式錯誤）不要直接放棄：改用 CPU 繼續，慢一點也比沒有保護好
     if (wasGpu && !gpuFallbackTried && YoloSegmenter) {
-      gpuFallbackTried = true;
+      gpuFallbackTried = true; frameErrors = 0;
       audio.say("顯示晶片出了問題，改用比較慢的方式繼續偵測", 3, true);
       try {
         yolo = await YoloSegmenter.loadWasm();
@@ -506,9 +510,9 @@ async function processFrame(now, id) {
   const procStart = performance.now();
   detector.tiltOk = Math.abs(tiltRatio) <= C.STEP_MAX_TILT;
   detector.pitchDeg = pitchDeg();
-  const tracks = await detector.process(frame, now, takeGyro());
+  const mine = detector, tracks = await mine.process(frame, now, takeGyro());
   const procMs = performance.now() - procStart;
-  if (!running || id !== runId) return;   // 等待辨識時已經按了停止，或這一幀已被判定卡住
+  if (!running || id !== runId || mine !== detector) return;   // 等待辨識時已經按了停止，或這一幀已被判定卡住、換了新的偵測器
   const staticHazards = detector.staticHazards;
   lastTracks = tracks.filter(tr => !tr.isPredicted); lastHazards = staticHazards; hasFrame = true;
   lastResultAt = performance.now();
@@ -523,7 +527,7 @@ async function processFrame(now, id) {
   else if (resumePending) audio.say(C.RESUME_TEXT, 3, true);
   resumePending = false;
   const update = engine.update(tracks, now, audio.alarmSpeaking(),
-    { brightness: detector.brightness, frameWidth: w, staticHazards, walking: walkingNow() });
+    { brightness: detector.brightness, blank: detector.blank, frameWidth: w, staticHazards, walking: walkingNow() });
 
   // 分析已暫停時不能繼續響舊的警示音（這一幀可能是暫停前就開始算的）
   // 語音也一樣：「偵測已暫停」剛念完又喊「停」，使用者會以為還有保護
@@ -640,9 +644,15 @@ async function loadYolo(id) {
 // ---------- 啟動／停止（iPhone 規定聲音必須在使用者點擊後才能播放）----------
 let wakeLock = null;
 const SCREEN_MAY_LOCK = "這支手機可能會自動鎖定螢幕，螢幕一關偵測就會停止，請把自動鎖定關閉。";
-async function requestWakeLock() {
+let wakeLockAsk = null;
+function requestWakeLock() {      // 開始時會要兩次：同時只留一個，不然停止時放不掉第一個，螢幕一直亮著耗電
+  if (wakeLock && !wakeLock.released) return;
+  return wakeLockAsk ??= askWakeLock().finally(() => { wakeLockAsk = null; });
+}
+async function askWakeLock() {
   try {
     wakeLock = await navigator.wakeLock?.request("screen");
+    if (!running && !starting) { wakeLock?.release().catch(() => {}); return; }      // 還沒要到就已經按了停止
     // 省電模式等原因可能讓系統收回：螢幕一關偵測就停，要馬上要回來
     wakeLock?.addEventListener("release", () => { if (running && !document.hidden) requestWakeLock(); });
   } catch (e) {
@@ -692,6 +702,7 @@ function announceReady() {
   if (SETTINGS_OVERRIDES.length) steps.push(`注意，這次用的是自訂設定，改了 ${SETTINGS_OVERRIDES.length} 項。`);
   if (!detector.hybrid) steps.push("AI 判斷沒有載入，這次只用數學判斷，突然出現的人可能來不及提醒。停止後再按開始會重試。");
   if (motionDenied) steps.push("沒有動作感測器的權限，手機拿歪時不會提醒。重新整理網頁後再按開始，可以重新允許。");
+  else if (!gravitySeen) steps.push("收不到這支手機的動作感測器，手機拿歪時不會提醒。");      // Android 沒有權限視窗，被關掉時也不會有錯誤
   if (frontCamera) steps.push("目前用的是前鏡頭，請改用有後鏡頭的手機。");
   // 省電模式會拒絕：功能在，但螢幕照樣會關，所以看有沒有真的要到
   if (!wakeLock || wakeLock.released) steps.push(SCREEN_MAY_LOCK);
@@ -782,7 +793,7 @@ $("startBtn").onclick = async () => {
     engine = new AlertEngine();
     lastTracks = []; lastHazards = []; hasFrame = false;
     running = true;
-    beepLogged = false;
+    beepLogged = false; frameErrors = 0;
     if (prefs.fieldlog) fieldlog.start({ text: `${MODES[prefs.mode]} ${yolo.backend} ${navigator.userAgent.slice(0, 80)}` });
     audio.start();
     requestWakeLock();

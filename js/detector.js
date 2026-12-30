@@ -137,6 +137,7 @@ export class HazardDetector {
     this.lastDepthTs = null;
     this.depthBoxes = new Map();      // 送去算深度的時間 → 當時物體的位置
     this.brightness = 255;
+    this.blank = false;
     this.lastDetectMs = 0;
     this.signals = [];
     this.tiltOk = true;               // 手機沒有明顯朝天或朝地（app.js 依加速度計設定；沒有感測器時視為正常）
@@ -378,6 +379,7 @@ export class HazardDetector {
     const totalPixels = w * h;
     const { gray, brightness, contrast } = toGray(frame.imageData.data, w, h);
     this.brightness = brightness;
+    this.blank = contrast < C.BLANK_FRAME_STD;      // 手指、衣服蓋住或整片過曝：下面不會辨識，警報規則要說出來
 
     // 相機自體運動：背景要排除上一幀的物體，否則物體的運動會被當成鏡頭轉動
     const motion = this.motionEstimator.update(gray, w, h, now, {
@@ -389,7 +391,7 @@ export class HazardDetector {
     // 深度圖在背景執行緒計算，這裡只拿最新、還沒過期的結果
     let disp = null, depthFresh = false;
     // 全黑或幾乎沒有內容的畫面（鏡頭被擋住）：深度模型一樣會算出東西，不能拿來說「頭上有障礙」
-    const unseeing = brightness < C.CAMERA_BLOCKED_MEAN || contrast < C.BLANK_FRAME_STD;
+    const unseeing = brightness < C.CAMERA_BLOCKED_MEAN || this.blank;
     if (this.depth && this.depth.available && !unseeing) {
       if ((this.frameIndex % C.DEPTH_INTERVAL === 1 || C.DEPTH_INTERVAL <= 1) && now - (this.lastDepthSubmit ?? -Infinity) >= C.DEPTH_MIN_INTERVAL_SEC
           && this.depth.submit(frame.canvas, w, h, now) && (this.lastDepthSubmit = now)) {
@@ -407,7 +409,7 @@ export class HazardDetector {
     const detectionFrame = this.frameIndex === 1 || this.frameIndex % C.DETECTION_INTERVAL === 0
       || this.lastDetectTs == null || now - this.lastDetectTs >= C.DETECTION_MAX_GAP_SEC;
     let current;
-    if (contrast < C.BLANK_FRAME_STD) {
+    if (this.blank) {
       // 這種幀沒有任何資訊（鏡頭被遮住、掉幀），不算漏抓，物體用預測位置暫留
       const held = new Set();
       for (const [trackId, track] of this.trackedObjects) {
