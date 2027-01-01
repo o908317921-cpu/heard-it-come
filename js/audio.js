@@ -242,6 +242,13 @@ export class AudioOutput {
     [0, 0.77, 1.1, 1.42].forEach(d => this.tone(C.BEEP_FREQ_HZ, 120, t + d, 0));
   }
 
+  // 操作說明裡試聽左右聲道（side：-1 左、1 右）：耳機戴反或手機設成單聲道時，方向會是錯的，要讓人先確認
+  demoSide(side) {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime + 0.02;
+    [0, 0.3].forEach(d => this.tone(C.BEEP_FREQ_HZ, 120, t + d, side));
+  }
+
   // 操作說明裡示範輕響：車還在旁邊，但雙方都沒有動
   demoCalm() {
     if (!this.ctx) return;

@@ -2312,6 +2312,14 @@ test("語音：第一個人的「停」正在念、別句在排隊時，第二�
     if (desc) Object.defineProperty(window, "speechSynthesis", desc); else delete window.speechSynthesis;
   }
 });
+test("操作說明試聽左右聲道：左邊只從左耳、右邊只從右耳", () => {
+  const a = new AudioOutput(), pans = [];
+  a.demoSide(1);                                       // 聲音引擎沒開起來時不能出錯
+  a.ctx = { currentTime: 0 };
+  a.tone = (freq, ms, at, pan) => pans.push(pan);
+  a.demoSide(-1); a.demoSide(1);
+  eq(pans, [-1, -1, 1, 1]);
+});
 test("語音：電量、鏡頭被擋住等提醒念到一半被警報打斷，安靜後補念一次，念完就不再重複", async () => {
   const spoken = [], fake = { speaking: false, pending: false, cancel() { fake.speaking = false; }, speak(u) { fake.speaking = true; fake.u = u; spoken.push(u.text); }, getVoices: () => [] };
   const desc = Object.getOwnPropertyDescriptor(window, "speechSynthesis"), wait = ms => new Promise(ok => setTimeout(ok, ms));
